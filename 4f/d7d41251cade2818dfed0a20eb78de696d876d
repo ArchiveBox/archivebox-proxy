@@ -1,0 +1,57 @@
+archivebox_proxy/cli.py
+  s_02e748cb09fbd4::t_86a8ca8ae950c4 681-682
+  s_02e748cb09fbd4::t_771c899ec7bfdb 58-60
+  s_02e748cb09fbd4::t_c92470c8a8f8fb 17,131-137,670-680,683-690
+  s_02e748cb09fbd4::t_3e8592e4562b08 16,121-123,129-130,247,634-636,651,662-669
+  s_02e748cb09fbd4::t_c53b6bbb892127 12,460-463
+  s_02e748cb09fbd4::t_8a1f6560534188 124-128,633,637-650,652-661
+Dockerfile
+  s_02e748cb09fbd4::t_236306df6ad0e8 19-21,32,57
+  s_02e748cb09fbd4::t_a2512bd372fb71 35-36,43,54,59,63,69
+README.md
+  s_02e748cb09fbd4::t_01ca31eaac6e1a 12,43,48,72,86,121,123,127,148,152,156
+  s_02e748cb09fbd4::t_b7a214d01fe313 54,58,64,77-84,92-96
+  s_02e748cb09fbd4::t_8890403a2106ac 66
+  s_02e748cb09fbd4::t_0f7b0695a23fa6 104,117,119
+tests/test_config_live.py
+  s_02e748cb09fbd4::t_744ebbcd15f940 223-234,236-258
+  s_02e748cb09fbd4::t_189f599952929f 235
+archivebox_proxy/trust.py
+  s_02e748cb09fbd4::t_226db3677ccc4b 46-57
+  s_02e748cb09fbd4::t_dedbbf5b17f70a 110-111,114-118,132-136
+  s_02e748cb09fbd4::t_fcbb74616ff751 1-19,21-45,58-70,74-109,112-113,119,137-139
+  s_02e748cb09fbd4::t_ca386abd1806d8 71-73,120-131
+  s_02e748cb09fbd4::t_6aab0baf6a9692 20
+.github/workflows/release.yml
+  s_02e748cb09fbd4::t_a68fbe0f3a1f6b 61
+  s_02e748cb09fbd4::t_401cda05cfe3fb 18-20
+bin/test_wheel.py
+  s_02e748cb09fbd4::t_c735b53691fefc 112-119
+  s_02e748cb09fbd4::t_0c9782e32a54c8 60-70
+  s_02e748cb09fbd4::t_a68fbe0f3a1f6b 3,10,35-37,71-78,107-111,120
+  s_02e748cb09fbd4::t_a27762fb6e3d1b 104-106
+.github/workflows/test.yml
+  s_02e748cb09fbd4::t_0c8af0afd8fc47 54-55
+docker-compose.capture.yml
+  s_02e748cb09fbd4::t_0c8af0afd8fc47 1-26
+src/main.rs
+  s_02e748cb09fbd4::t_f26d7ca2ce8f7a 16-17,20-21,48-54,112,145
+docker-compose.archive.yml
+  s_02e748cb09fbd4::t_0c8af0afd8fc47 1-13
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "4fd7d41251cade2818dfed0a20eb78de696d876d",
+  "prompts": {},
+  "sessions": {
+    "s_02e748cb09fbd4": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a20f15-3455-7a71-9954-84b4e51eec05",
+        "model": "gpt-6-astra"
+      },
+      "human_author": "Nick Sweeting <git@sweeting.me>"
+    }
+  }
+}
