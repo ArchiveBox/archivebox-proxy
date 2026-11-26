@@ -1,0 +1,68 @@
+compose.capture.yaml
+  s_02e748cb09fbd4::t_75778336002a4d 7
+  s_02e748cb09fbd4::t_432a2df9e8189c 12
+hatch_build.py
+  s_02e748cb09fbd4::t_3cc3c682ac9447 1-38,43-47,49-82
+  s_02e748cb09fbd4::t_f73cddd5ab1261 39-42
+  s_02e748cb09fbd4::t_48fc25c8c3b721 48
+.github/workflows/release.yml
+  s_02e748cb09fbd4::t_8ee80ffa5670bd 1-61,63-118
+  s_02e748cb09fbd4::t_4bb7e03d057dd7 62
+Dockerfile
+  s_02e748cb09fbd4::t_faf9b8ecae4c32 15-19,29-30,32-33,40,51-53,63
+  s_02e748cb09fbd4::t_0d39a1b6c20646 24
+  s_02e748cb09fbd4::t_75778336002a4d 2
+.github/workflows/test.yml
+  s_02e748cb09fbd4::t_8ee80ffa5670bd 73-82
+archivebox_proxy/cli.py
+  s_02e748cb09fbd4::t_78a89f65923149 346-348,360-362,382-388,391-407,411-416,430-432,438-440,650-652,664-666,671-673,683-684,687
+  s_02e748cb09fbd4::t_0dbdded46deaa1 369-373,377-381,408-410,417-429,433-437,441,456-459,546-547,551,572,615,649,653-663,667-670,674-675,692
+  s_02e748cb09fbd4::t_0303d9bc51955b 10,59-60,390,676-682,685-686,688,693-695
+  s_10554c5ae741b6::t_2272db5156481a 1,21-23,45-57,64-85,88,90-95,97-98,100-103,105-119,121,123-124,126-184,188,190-220,225,234,319-324
+  s_02e748cb09fbd4::t_4c36ac45ad2e55 15-16,61,389
+README.md
+  s_02e748cb09fbd4::t_e5e7cbcdfcc7f6 12,16,51,55,57,60-61,64,66,68,70,73,76,79,81,89-91,93-97,99,101,105,107,109-114,116,118,120-124,126,128-129,131,133-141,143,145,147,149,155,157-162,165,167,169-171,173
+  s_02e748cb09fbd4::t_6cca643045d5c3 24,28,35,46
+  s_02e748cb09fbd4::t_ee3b57afaedaf5 13,153,177
+  s_02e748cb09fbd4::t_c935ad78387e8b 3,17,83,183
+archivebox-proxy.service
+  s_02e748cb09fbd4::t_75778336002a4d 13
+tests/test_proxy_live.py
+  s_02e748cb09fbd4::t_0dbdded46deaa1 32
+bin/test_wheel.py
+  s_02e748cb09fbd4::t_8377eb45449109 125
+  s_02e748cb09fbd4::t_2a3791adef5be2 123-124,126-129
+  s_02e748cb09fbd4::t_f73cddd5ab1261 1-66,68-77,79-91,93-94,96-111,113-122,130-133
+  s_10554c5ae741b6::t_8a0a2c49dd2e12 67,78,92,95,112
+pyproject.toml
+  s_02e748cb09fbd4::t_3cc3c682ac9447 5-7,9-19,25,28-35,37-39
+  s_02e748cb09fbd4::t_4bb7e03d057dd7 36,59
+  s_02e748cb09fbd4::t_f73cddd5ab1261 4,53-58,60-68
+  s_02e748cb09fbd4::t_f2b1ab301fe44e 40
+uv.lock
+  s_02e748cb09fbd4::t_7fca60bf106ae6 219-220,234-235,730-738
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "6649922aed2d0401878fbdf0eaa585efe94d8ec9",
+  "prompts": {},
+  "sessions": {
+    "s_02e748cb09fbd4": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a20f15-3455-7a71-9954-84b4e51eec05",
+        "model": "gpt-6-astra"
+      },
+      "human_author": "Nick Sweeting <git@sweeting.me>"
+    },
+    "s_10554c5ae741b6": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a21719-9eb2-7231-840a-943aef43c067",
+        "model": "gpt-6-astra"
+      },
+      "human_author": "Nick Sweeting <git@sweeting.me>"
+    }
+  }
+}
