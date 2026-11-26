@@ -1,0 +1,20 @@
+tests/test_config_live.py
+  s_02e748cb09fbd4::t_083af4b0e3143e 201,203,217,219
+  s_02e748cb09fbd4::t_106b0420022ed3 170-200,202,204-216,218,220-222
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "f398f7c57a40a7cd8f1f5995514c624aa726d59b",
+  "prompts": {},
+  "sessions": {
+    "s_02e748cb09fbd4": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a20f15-3455-7a71-9954-84b4e51eec05",
+        "model": "gpt-6-astra"
+      },
+      "human_author": "Nick Sweeting <git@sweeting.me>"
+    }
+  }
+}
