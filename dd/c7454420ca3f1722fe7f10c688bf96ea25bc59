@@ -1,0 +1,29 @@
+archivebox_proxy/cache.py
+  s_02e748cb09fbd4::t_74f4839d5a8d93 84-94,96-105,147,156-165,174,180-181,183,221,224,226-232,234-237
+  s_02e748cb09fbd4::t_2c94c637b105ec 95,179,182,233,238
+tests/test_cache_live.py
+  s_02e748cb09fbd4::t_2489bb54d18af3 5-6,8,12-64
+  s_02e748cb09fbd4::t_5615943434609e 65-66
+archivebox_proxy/server.py
+  s_02e748cb09fbd4::t_74f4839d5a8d93 83-85,110-112,185-189,191
+  s_02e748cb09fbd4::t_d1a99e9fd1ddb4 86,190
+patches/proxelar-capture.patch
+  s_02e748cb09fbd4::t_ccc479865476f7 30-36
+  s_02e748cb09fbd4::t_839f4a0c04b1b2 1-29,37-61
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "ddc7454420ca3f1722fe7f10c688bf96ea25bc59",
+  "prompts": {},
+  "sessions": {
+    "s_02e748cb09fbd4": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a20f15-3455-7a71-9954-84b4e51eec05",
+        "model": "gpt-6-astra"
+      },
+      "human_author": "Nick Sweeting <git@sweeting.me>"
+    }
+  }
+}
