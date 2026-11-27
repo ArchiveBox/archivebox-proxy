@@ -1,0 +1,23 @@
+README.md
+  s_02e748cb09fbd4::t_4b38e10d007bb5 58
+.github/workflows/test.yml
+  s_02e748cb09fbd4::t_b118ed25598024 71,80
+docker-compose.yml
+  s_02e748cb09fbd4::t_e170aec810bf23 56
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "7ac31c83ad87336c0f9430b52a64b33760cbadee",
+  "prompts": {},
+  "sessions": {
+    "s_02e748cb09fbd4": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a20f15-3455-7a71-9954-84b4e51eec05",
+        "model": "gpt-6-astra"
+      },
+      "human_author": "Nick Sweeting <git@sweeting.me>"
+    }
+  }
+}
