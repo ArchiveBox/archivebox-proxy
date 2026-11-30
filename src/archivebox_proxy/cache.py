@@ -44,16 +44,33 @@ def body(message):
     return base64.b64decode(value) if isinstance(value, str) else bytes(value)
 
 
-def fingerprint(request):
-    # Preserve exact URL/query order and POST bytes. Cookie changes in this
-    # single-user cache intentionally do not invalidate otherwise equal requests.
-    hs = {k.lower(): v for k, v in headers(request)}
+def fingerprint(request, key_headers=("range", "accept-encoding", "content-type")):
+    # Framing and cache directives do not select a representation. Preserve all
+    # other headers so shared clients cannot receive another identity's response.
+    # Personal archive replay retains its existing selected-header behavior.
+    fields = headers(request)
+    connection = {
+        item.strip().lower()
+        for k, v in fields
+        if k.lower() == "connection"
+        for item in v.split(",")
+    }
+    omitted = HOP | connection | {"content-length", "cache-control", "pragma"}
     parts = [
         request["method"],
         urldefrag(request["uri"])[0],
         hashlib.sha256(body(request)).hexdigest(),
     ]
-    parts += [hs.get(k, "") for k in ("range", "accept-encoding", "content-type")]
+    if key_headers == "*":
+        parts.append(
+            sorted(
+                ((k.lower(), v) for k, v in fields if k.lower() not in omitted),
+                key=lambda field: field[0],
+            )
+        )
+    else:
+        hs = {k.lower(): v for k, v in fields}
+        parts += [hs.get(k, "") for k in key_headers]
     return hashlib.sha256(json.dumps(parts, ensure_ascii=True).encode()).hexdigest()
 
 
@@ -105,7 +122,7 @@ def complete_response(status, fields, size, method="GET"):
     return True
 
 
-def expiry(fields, now):
+def expiry(fields, now, minimum=DAY):
     hs = {k.lower(): v for k, v in fields}
     # Origins commonly split max-age and public into separate header fields.
     # Treat them as one field list; a dict alone would silently lose max-age.
@@ -124,16 +141,17 @@ def expiry(fields, now):
         lifetime = max(lifetime, parsedate_to_datetime(hs["expires"]).timestamp() - now)
     except (KeyError, ValueError, TypeError, OverflowError):
         pass
-    return now + max(DAY, lifetime)
+    return now + max(minimum, lifetime)
 
 
 class Cache:
-    def __init__(self, directory, max_bytes=50 * 1024**3):
+    def __init__(self, directory, max_bytes=50 * 1024**3, ttl=DAY):
         self.root = Path(directory).resolve()
         self.root.mkdir(parents=True, exist_ok=True)
         self.blobs = self.root / "bodies"
         self.blobs.mkdir(exist_ok=True)
         self.max_bytes = max_bytes
+        self.ttl = ttl
         self.lock = threading.RLock()
         self.files_lock = threading.RLock()
         self.db = sqlite3.connect(self.root / "cache.sqlite3", check_same_thread=False)
@@ -218,7 +236,7 @@ class Cache:
             status,
             json.dumps(response_headers(fields, len(payload), method, status)),
             len(payload),
-            expiry(fields, now),
+            expiry(fields, now, self.ttl),
             now,
         )
         with ExitStack() as staging:

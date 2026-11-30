@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import queue
+import re
 import secrets
 import shlex
 import shutil
@@ -196,6 +197,25 @@ def parser():
         default="auto",
         help="Response lookup policy (default: auto)",
     )
+    cache.add_argument(
+        "--cache-ttl",
+        type=int,
+        default=86400,
+        metavar="SECONDS",
+        help="Minimum cache retention (default: 86400 seconds)",
+    )
+    cache.add_argument(
+        "--cache-key-headers",
+        default="range,accept-encoding,content-type",
+        metavar="HEADERS",
+        help="Comma-separated request headers included in cache keys; '*' matches all end-to-end headers (default: range,accept-encoding,content-type)",
+    )
+    cache.add_argument(
+        "--cache-exclude",
+        type=re.compile,
+        metavar="REGEX",
+        help="Bypass caching for URLs matching this regular expression",
+    )
 
     advanced = p.add_argument_group("Advanced")
     advanced.add_argument(
@@ -255,7 +275,9 @@ def parser():
         if value is None and action.dest == "wireguard_endpoint":
             value = os.environ.get("WIREGUARD_ENDPOINT")
         if value is not None and (
-            value or action.dest in ("record", "cache", "replay", "verbose")
+            value
+            or action.dest
+            in ("record", "cache", "replay", "verbose", "cache_key_headers")
         ):
             action.default = value
     # Repeated CLI --hook arguments replace PROXY_HOOK, rather than silently
@@ -506,6 +528,15 @@ async def serve(args):
         archive=args.archive,
         policy=args.policy,
         max_bytes=int(args.cache_gb * 1024**3),
+        cache_ttl=args.cache_ttl,
+        cache_key_headers="*"
+        if args.cache_key_headers.strip() == "*"
+        else [
+            name.strip().lower()
+            for name in args.cache_key_headers.split(",")
+            if name.strip()
+        ],
+        cache_exclude=args.cache_exclude,
         body_limit=args.body_limit,
         record=args.record,
         caching=args.cache,
@@ -719,6 +750,7 @@ def main():
             options.error(f"PROXY_HOOK: {exc}")
     if (
         args.body_limit <= 0
+        or args.cache_ttl < 0
         or args.cache_gb <= 0
         or not 0 < args.port < 65536
         or not 0 < args.worker_port < 65536

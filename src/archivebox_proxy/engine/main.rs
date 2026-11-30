@@ -101,21 +101,34 @@ async fn main() -> Result<()> {
             .map_err(anyhow::Error::from)
     });
     let mut handlers = JoinSet::new();
+    let mut lookups = JoinSet::new();
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => break,
             ended = jobs.join_next() => { ended.context("proxy stopped")???; break; },
             completed = handlers.join_next(), if !handlers.is_empty() => { completed.unwrap()??; },
+            completed = lookups.join_next(), if !lookups.is_empty() => { completed.unwrap()??; },
             event = events_rx.recv() => {
                 let event = event.context("Proxelar event channel closed")?;
                 let client = client.clone();
                 let url = backend.clone();
                 let token = token.clone();
                 let intercept = intercept.clone();
-                // Bound outstanding controller work so sustained traffic cannot
-                // create an unbounded task queue. Store failures terminate capture.
-                if handlers.len() >= 128 { handlers.join_next().await.unwrap()??; }
-                handlers.spawn(async move { dispatch(event, client, url, token, intercept, args.worker).await });
+                // Cache-miss followers wait for RequestComplete to publish their
+                // leader. They must not occupy its bounded persistence workers.
+                // Reject excess lookups without blocking completion admission.
+                if let ProxyEvent::RequestIntercepted { id, .. } = &event {
+                    if lookups.len() >= 1024 {
+                        let _ = intercept.resolve(*id, InterceptDecision::Block {
+                            status: 503, body: bytes::Bytes::from_static(b"Proxy busy"),
+                        });
+                    } else {
+                        lookups.spawn(async move { dispatch(event, client, url, token, intercept, args.worker).await });
+                    }
+                } else {
+                    if handlers.len() >= 128 { handlers.join_next().await.unwrap()??; }
+                    handlers.spawn(async move { dispatch(event, client, url, token, intercept, args.worker).await });
+                }
             }
         }
     }
@@ -124,6 +137,8 @@ async fn main() -> Result<()> {
     // waiting in the bounded channel even though their clients received bytes.
     events_rx.close();
     jobs.abort_all();
+    lookups.abort_all();
+    while lookups.join_next().await.is_some() {}
     while jobs.join_next().await.is_some() {}
     while let Some(event) = events_rx.recv().await {
         if let ProxyEvent::RequestIntercepted { id, .. } = event {
@@ -235,6 +250,16 @@ async fn dispatch(
                     request,
                     response,
                 } => {
+                    // Replay is already persisted. The controller discards these
+                    // events, so encoding the entire cached body as base64 and
+                    // posting it back only repeats CPU, memory and socket work.
+                    if response
+                        .headers()
+                        .get("x-archivebox-proxy-cache")
+                        .is_some_and(|value| value == b"HIT")
+                    {
+                        return Ok(());
+                    }
                     serde_json::json!({"RequestComplete": {
                         "id": id,
                         "request": request_json(&request)?,

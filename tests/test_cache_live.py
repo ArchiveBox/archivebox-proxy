@@ -4,9 +4,130 @@ import json
 import sqlite3
 import subprocess
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 from test_proxy_live import Proxy
+
+
+def test_shared_cache_keeps_request_headers_and_coalesces_cold_posts(tmp_path):
+    proxy = Proxy(
+        tmp_path / "shared", "--cache-key-headers", "*", "--no-record", "--no-replay"
+    )
+    # More than the native dispatch bound exposes followers blocking the
+    # RequestComplete event that must commit their leader's response.
+    url = "https://httpbingo.org/delay/2"
+    try:
+
+        def fetch(_):
+            return proxy.fetch(
+                url,
+                payload="body=one",
+                headers={"Cookie": "session=first", "Authorization": "Bearer first"},
+            )
+
+        with ThreadPoolExecutor(max_workers=160) as pool:
+            responses = list(pool.map(fetch, range(160)))
+        assert (
+            sum(b"x-archivebox-proxy-cache: HIT" in fields for fields, _ in responses)
+            == 159
+        )
+        assert len({payload for _, payload in responses}) == 1
+        # /delay postpones reading POST bodies and also fails on a second
+        # keep-alive request from Python's ordinary http.client. Use the normal
+        # echo endpoint for identity checks after the delayed concurrency check.
+        url = "https://httpbingo.org/post"
+        fetch(None)
+        proxy.wait_stored(url, method="POST")
+        for header in ("Cookie", "Authorization"):
+            changed = {"Cookie": "session=first", "Authorization": "Bearer first"}
+            changed[header] = (
+                "session=second" if header == "Cookie" else "Bearer second"
+            )
+            fields, payload = proxy.fetch(url, payload="body=one", headers=changed)
+            assert b"x-archivebox-proxy-cache: HIT" not in fields
+            assert json.loads(payload)["headers"][header] == [changed[header]]
+            proxy.wait_stored(url, method="POST")
+            fields, replayed = proxy.fetch(url, payload="body=one", headers=changed)
+            assert b"x-archivebox-proxy-cache: HIT" in fields
+            assert replayed == payload
+        for values in (["first", "second"], ["second", "first"]):
+            fields, payload = proxy.fetch(
+                url, payload="body=order", headers={"X-Variant": values}
+            )
+            assert b"x-archivebox-proxy-cache: HIT" not in fields
+            assert json.loads(payload)["headers"]["X-Variant"] == values
+            proxy.wait_stored(url, method="POST")
+        assert not (proxy.data / "navigations.jsonl").exists()
+    finally:
+        proxy.close()
+
+
+def test_cache_exclusion_and_configurable_retention(tmp_path):
+    proxy = Proxy(
+        tmp_path / "cache",
+        "--cache-ttl",
+        "259200",
+        "--cache-exclude",
+        r"^https://pypi\.org/simple/",
+    )
+    try:
+        url = "https://pypi.org/simple/atomicwrites/"
+        for _ in range(2):
+            fields, payload = proxy.fetch(
+                url, headers={"Accept": "application/vnd.pypi.simple.v1+json"}
+            )
+            assert b"x-archivebox-proxy-cache: HIT" not in fields
+            assert json.loads(payload)["name"] == "atomicwrites"
+        url = "https://news.ycombinator.com/y18.svg"
+        proxy.fetch(url)
+        proxy.wait_stored(url)
+        with sqlite3.connect(proxy.data / "cache.sqlite3") as db:
+            rows = db.execute("SELECT expires-used FROM responses").fetchall()
+        assert len(rows) == 1
+        assert rows[0][0] >= 259199
+    finally:
+        proxy.close()
+
+
+def test_failed_origin_releases_concurrent_cache_waiters(tmp_path):
+    proxy = Proxy(tmp_path / "failure", "--no-record", "--no-replay")
+    try:
+
+        def fetch(_):
+            return subprocess.run(
+                [
+                    "curl",
+                    "--noproxy",
+                    "",
+                    "--silent",
+                    "--show-error",
+                    "--max-time",
+                    "10",
+                    "--proxy",
+                    f"http://127.0.0.1:{proxy.port}",
+                    "--cacert",
+                    str(proxy.data / "ca/proxelar-ca.pem"),
+                    "--output",
+                    "/dev/null",
+                    "--write-out",
+                    "%{http_code}",
+                    "https://expired.badssl.com/",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            results = list(pool.map(fetch, range(8)))
+        assert all(
+            result.returncode == 0 and result.stdout == "502" for result in results
+        ), results
+        with sqlite3.connect(proxy.data / "cache.sqlite3") as db:
+            assert db.execute("SELECT count(*) FROM responses").fetchone()[0] == 0
+    finally:
+        proxy.close()
 
 
 @pytest.mark.parametrize(

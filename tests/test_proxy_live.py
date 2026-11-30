@@ -78,7 +78,8 @@ class Proxy:
             "-",
         ]
         for k, v in (headers or {}).items():
-            command += ["-H", f"{k}: {v}"]
+            for value in v if isinstance(v, list) else [v]:
+                command += ["-H", f"{k}: {value}"]
         if payload is not None:
             command += ["--data-binary", payload]
         result = subprocess.run(command + [url], capture_output=True, check=False)

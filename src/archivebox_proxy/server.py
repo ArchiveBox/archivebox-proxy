@@ -35,6 +35,9 @@ class Controller:
         archive=None,
         policy="auto",
         max_bytes=50 * 1024**3,
+        cache_ttl=86400,
+        cache_key_headers=("range", "accept-encoding", "content-type"),
+        cache_exclude=None,
         body_limit=64 * 1024**2,
         record=True,
         caching=True,
@@ -43,7 +46,12 @@ class Controller:
         hook_env=None,
         hook_cwd=None,
     ):
-        self.cache = Cache(directory, max_bytes)
+        self.cache = Cache(directory, max_bytes, cache_ttl)
+        self.cache_key_headers, self.cache_exclude = (
+            cache_key_headers,
+            cache_exclude,
+        )
+        self.pending = {}
         self.archive = Archive(archive, self.cache.root / "archive-index.sqlite3")
         self.token, self.policy = token, policy
         self.record, self.caching, self.archive_replay = record, caching, replay
@@ -91,11 +99,12 @@ class Controller:
             hs.get("upgrade", "").lower() == "websocket"
             or request["method"] == "CONNECT"
             or request.get("body_metadata", {}).get("truncated")
+            or (self.cache_exclude and self.cache_exclude.search(request["uri"]))
         ):
             # A capped request snapshot is only a prefix. It cannot share a
             # cache key with a complete smaller POST containing those bytes.
             return web.json_response({"block": self.policy == "offline"})
-        key = await asyncio.to_thread(fingerprint, request)
+        key = await asyncio.to_thread(fingerprint, request, self.cache_key_headers)
         hit = (
             await asyncio.to_thread(
                 self.cache.get,
@@ -145,6 +154,23 @@ class Controller:
                         request["uri"],
                     )
                     return self.replay_ticket(hit, request["method"])
+        if self.caching and self.policy == "auto":
+            pending = self.pending.get(key)
+            if pending:
+                # Claim after the awaited lookups, without yielding between the
+                # check and insertion. Otherwise simultaneous misses all forward.
+                # Cancelling a follower must not cancel the origin's cache fill.
+                await asyncio.shield(pending[1])
+                hit = await asyncio.to_thread(
+                    self.cache.get, key, method=request["method"], open_body=True
+                )
+                if hit:
+                    return self.replay_ticket(hit, request["method"])
+            else:
+                self.pending[key] = (
+                    time.monotonic(),
+                    asyncio.get_running_loop().create_future(),
+                )
         self.stats["miss"] += 1
         LOG.info(
             "%s %s %s %s %s",
@@ -196,6 +222,7 @@ class Controller:
                 else "visitor"
             )
             request, response = flow["request"], flow["response"]
+            key = await asyncio.to_thread(fingerprint, request, self.cache_key_headers)
             if any(
                 k.lower() == "x-archivebox-proxy-cache" and v in ("HIT", "ERROR")
                 for k, v in headers(response)
@@ -203,6 +230,9 @@ class Controller:
                 # Synthetic replay also emits RequestComplete. Re-storing it
                 # would extend its TTL on every hit instead of expiring it.
                 # Local proxy failures must not replace an origin capture either.
+                pending = self.pending.pop(key, None)
+                if pending:
+                    pending[1].set_result(None)
                 return web.Response(status=204)
             if any(
                 m.get("body_metadata", {}).get("truncated") for m in (request, response)
@@ -215,10 +245,16 @@ class Controller:
                     request["method"],
                     request["uri"],
                 )
-            elif self.caching and self.policy != "offline":
+            elif (
+                self.caching
+                and self.policy != "offline"
+                and not (
+                    self.cache_exclude and self.cache_exclude.search(request["uri"])
+                )
+            ):
                 stored = await asyncio.to_thread(
                     lambda: self.cache.put(
-                        fingerprint(request),
+                        key,
                         int(response["status"]),
                         headers(response),
                         body(response),
@@ -235,8 +271,17 @@ class Controller:
                     request["method"],
                     request["uri"],
                 )
+            pending = self.pending.pop(key, None)
+            if pending:
+                pending[1].set_result(None)
         else:
             kind = next(iter(event))
+            if kind == "Error":
+                # Native transport errors currently carry no request ID. Release
+                # waiting clients rather than leave them behind a failed fill.
+                for _, future in self.pending.values():
+                    future.set_result(None)
+                self.pending.clear()
             self.stats[kind] += 1
             # Keep native protocol events without inventing WARC encodings for
             # DNS, WebSocket messages or raw UDP. Rotation bounds debug storage.
@@ -256,13 +301,31 @@ class Controller:
             response = web.StreamResponse(status=hit["status"], headers=fields)
             await response.prepare(req)
             if method != "HEAD":
-                while chunk := await asyncio.to_thread(f.read, 128 * 1024):
-                    await response.write(chunk)
+                if "path" in hit:
+                    # The controller-to-engine connection is local HTTP. Send
+                    # the already-open immutable file directly, avoiding a thread
+                    # wakeup and two Python copies for every 128 KiB. Holding this
+                    # descriptor also preserves replay across concurrent eviction.
+                    if hit["size"]:
+                        if req.transport is None:
+                            raise ConnectionResetError("Replay client disconnected")
+                        sent = await asyncio.get_running_loop().sendfile(
+                            req.transport, f, count=hit["size"]
+                        )
+                        if sent != hit["size"]:
+                            raise ConnectionResetError("Cached body was truncated")
+                else:
+                    while chunk := await asyncio.to_thread(f.read, 128 * 1024):
+                        await response.write(chunk)
             await response.write_eof()
         return response
 
     async def maintenance(self):
         while True:
+            for key, (started, future) in list(self.pending.items()):
+                if time.monotonic() - started >= 120:
+                    self.pending.pop(key)
+                    future.set_result(None)
             if self.caching:
                 await asyncio.to_thread(self.cache.prune)
             if self.archive_replay:
@@ -304,6 +367,9 @@ class Controller:
         app.router.add_get("/health", health)
 
         async def close_replays(_):
+            for _, future in self.pending.values():
+                future.cancel()
+            self.pending.clear()
             for item in self.replays.values():
                 item[3].close()
             self.replays.clear()

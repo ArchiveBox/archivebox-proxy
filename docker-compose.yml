@@ -16,7 +16,10 @@ x-archivebox: &archivebox
       COPY pyproject.toml uv.lock LICENSE README.md ./
       # Reuse compiled dependencies across Python edits, and install the exact
       # runtime dependency versions tested by the repository lockfile.
+      # COPY preserves timestamps, which can predate a cached binary built from
+      # different source. Refresh this crate before trusting Cargo's target cache.
       RUN --mount=type=cache,target=/build/target --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,target=/root/.cache \
+          touch src/archivebox_proxy/engine/main.rs && \
           uv run --no-project --python 3.13 python bin/build_engine.py --locked --release && \
           uv run --no-project --python 3.13 python bin/build_wheel.py --engine /build/target/release/archivebox-proxy-engine --out-dir /wheels && \
           uv export --locked --no-dev --no-emit-project --output-file /wheels/constraints.txt
