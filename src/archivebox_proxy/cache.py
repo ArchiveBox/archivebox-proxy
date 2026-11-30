@@ -6,18 +6,23 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import sqlite3
 import threading
 import time
 from contextlib import ExitStack
+from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from pathlib import Path
-from urllib.parse import urldefrag
+from urllib.parse import parse_qsl, urldefrag, urlsplit
 
 DAY = 86400
 HOP = {
     "connection",
     "proxy-connection",
+    "proxy-authorization",
+    "proxy-authenticate",
+    "te",
     "keep-alive",
     "transfer-encoding",
     "upgrade",
@@ -49,6 +54,10 @@ def fingerprint(request, key_headers=("range", "accept-encoding", "content-type"
     # other headers so shared clients cannot receive another identity's response.
     # Personal archive replay retains its existing selected-header behavior.
     fields = headers(request)
+    # HTTP/2 carries authority outside the ordinary headers. Match the same
+    # effective Host across transports, while preserving explicit Host overrides.
+    if not any(name.lower() == "host" for name, _ in fields):
+        fields.append(("host", urlsplit(request["uri"]).netloc))
     connection = {
         item.strip().lower()
         for k, v in fields
@@ -122,7 +131,7 @@ def complete_response(status, fields, size, method="GET"):
     return True
 
 
-def expiry(fields, now, minimum=DAY):
+def expiry(fields, now, minimum=DAY, *, respect_headers=False, status=200):
     hs = {k.lower(): v for k, v in fields}
     # Origins commonly split max-age and public into separate header fields.
     # Treat them as one field list; a dict alone would silently lose max-age.
@@ -141,17 +150,91 @@ def expiry(fields, now, minimum=DAY):
         lifetime = max(lifetime, parsedate_to_datetime(hs["expires"]).timestamp() - now)
     except (KeyError, ValueError, TypeError, OverflowError):
         pass
-    return now + max(minimum, lifetime)
+    expires = now + max(minimum, lifetime)
+    if not respect_headers:
+        return expires
+    directives = {
+        item.partition("=")[0].strip().lower() for item in cache_control.split(",")
+    }
+    # CI must revisit session/control responses instead of replaying credentials
+    # that no longer work. Personal archive mode retains its existing policy.
+    if directives & {"no-store", "no-cache", "private"} or any(
+        item.strip() == "*"
+        for name, value in fields
+        if name.lower() == "vary"
+        for item in value.split(",")
+    ):
+        return now
+    shared_ages = [
+        int(value)
+        for value in re.findall(
+            r'(?:^|[,\s])s-maxage\s*=\s*"?(\d+)', cache_control, re.IGNORECASE
+        )
+    ]
+    strict_ages = shared_ages or ages
+    if len(set(strict_ages)) > 1:
+        return now  # Conflicting freshness directives cannot prove a fresh entry.
+    if strict_ages:
+        # Date keeps existing entries honest when strict caching is enabled on
+        # a previously populated archive, and avoids resetting age on every HIT.
+        age_seconds = int(age) if age.isdecimal() else 0
+        try:
+            age_seconds = max(
+                age_seconds, now - parsedate_to_datetime(hs["date"]).timestamp()
+            )
+        except (KeyError, ValueError, TypeError, OverflowError):
+            pass
+        expires = now + max(0, strict_ages[0] - age_seconds)
+    elif "expires" in hs:
+        expires = now + max(0, lifetime)
+    if "x-xet-token-expiration" in hs:
+        value = hs["x-xet-token-expiration"]
+        if not re.fullmatch(r"[0-9]{1,12}", value):
+            return now
+        expires = min(expires, int(value))
+    if 300 <= status < 400 and "location" in hs:
+        # A long-lived redirect can point at a short-lived signed download URL.
+        # Expire the redirect itself; the downloaded object's bytes stay useful.
+        try:
+            query = {
+                key.lower(): value
+                for key, value in parse_qsl(urlsplit(hs["location"]).query)
+            }
+            if "sig" in query:
+                deadline = datetime.fromisoformat(query["se"])
+                if deadline.tzinfo is None:
+                    return now
+                expires = min(expires, deadline.timestamp())
+            for prefix in ("x-amz-", "x-goog-"):
+                if prefix + "signature" in query:
+                    started = datetime.strptime(
+                        query[prefix + "date"], "%Y%m%dT%H%M%SZ"
+                    ).replace(tzinfo=UTC)
+                    lifetime = query[prefix + "expires"]
+                    if not re.fullmatch(r"[0-9]{1,12}", lifetime):
+                        return now
+                    expires = min(expires, started.timestamp() + int(lifetime))
+            if (
+                "signature" in query
+                and {"googleaccessid", "awsaccesskeyid"} & query.keys()
+            ):
+                expires = min(expires, int(query["expires"]))
+        except (KeyError, ValueError, OverflowError, OSError):
+            return now
+    return expires
 
 
 class Cache:
-    def __init__(self, directory, max_bytes=50 * 1024**3, ttl=DAY):
+    def __init__(
+        self, directory, max_bytes=50 * 1024**3, ttl=DAY, *, respect_headers=False
+    ):
         self.root = Path(directory).resolve()
         self.root.mkdir(parents=True, exist_ok=True)
         self.blobs = self.root / "bodies"
         self.blobs.mkdir(exist_ok=True)
         self.max_bytes = max_bytes
         self.ttl = ttl
+        self.respect_headers = respect_headers
         self.lock = threading.RLock()
         self.files_lock = threading.RLock()
         self.db = sqlite3.connect(self.root / "cache.sqlite3", check_same_thread=False)
@@ -186,6 +269,15 @@ class Cache:
                 return None
             path = self.blobs / row[0]
             fields = json.loads(row[2])
+            if (
+                self.respect_headers
+                and not historical
+                and expiry(
+                    fields, time.time(), self.ttl, respect_headers=True, status=row[1]
+                )
+                <= time.time()
+            ):
+                return None
             stream = None
             try:
                 stream = path.open("rb")
@@ -219,31 +311,43 @@ class Cache:
             return result
 
     def put(self, key, status, fields, payload, method="GET"):
+        stream = hasattr(payload, "read")
+        size = os.fstat(payload.fileno()).st_size if stream else len(payload)
         if (
             status < 200
             or status == 304
-            or not complete_response(status, fields, len(payload), method)
+            or not complete_response(status, fields, size, method)
         ):
             return False
-        name = hashlib.sha256(payload).hexdigest()
+        now = time.time()
+        expires = expiry(
+            fields, now, self.ttl, respect_headers=self.respect_headers, status=status
+        )
+        if self.respect_headers and expires <= now:
+            return False
+        if stream:
+            payload.seek(0)
+            name = hashlib.file_digest(payload, "sha256").hexdigest()
+            payload.seek(0)
+        else:
+            name = hashlib.sha256(payload).hexdigest()
         path = self.blobs / name
         import tempfile
 
-        now = time.time()
         metadata = (
             key,
             name,
             status,
-            json.dumps(response_headers(fields, len(payload), method, status)),
-            len(payload),
-            expiry(fields, now, self.ttl),
+            json.dumps(response_headers(fields, size, method, status)),
+            size,
+            expires,
             now,
         )
         with ExitStack() as staging:
             with self.files_lock:
                 # Content-addressed bodies are immutable. A second URL or concurrent
                 # capture may reuse the bytes without another disk write or fsync.
-                if path.is_file() and path.stat().st_size == len(payload):
+                if path.is_file() and path.stat().st_size == size:
                     with self.lock:
                         self.db.execute(
                             "INSERT OR REPLACE INTO responses VALUES (?,?,?,?,?,?,?)",
@@ -266,13 +370,16 @@ class Cache:
             f = staged
             temp = Path(f.name)
             try:
-                f.write(payload)
+                if stream:
+                    shutil.copyfileobj(payload, f, 128 * 1024)
+                else:
+                    f.write(payload)
                 f.flush()
                 os.fsync(f.fileno())
                 with self.files_lock:
                     # A concurrent writer may have published the same digest
                     # while this one staged it; keep that existing complete file.
-                    if not path.is_file() or path.stat().st_size != len(payload):
+                    if not path.is_file() or path.stat().st_size != size:
                         os.replace(temp, path)
                     with self.lock:
                         self.db.execute(

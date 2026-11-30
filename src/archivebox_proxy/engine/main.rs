@@ -3,6 +3,8 @@
 use anyhow::{Context, Result, bail};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use clap::Parser;
+use futures_util::StreamExt;
+use proxelar_proto::{BodyFrame, ErrorKind, ProtocolError, ProxyBody};
 use proxyapi::{
     DnsConfig, InterceptConfig, InterceptDecision, Proxy, ProxyConfig, ProxyEvent, ProxyMode,
     UpstreamTlsConfig, WireGuardConfig,
@@ -15,8 +17,12 @@ use tokio::{sync::mpsc, task::JoinSet};
 struct Args {
     #[arg(long, required_unless_present = "init_ca")]
     backend: Option<String>,
+    #[arg(long, required_unless_present = "init_ca")]
+    backend_socket: Option<PathBuf>,
     #[arg(long)]
     ca_dir: PathBuf,
+    #[arg(long, required_unless_present = "init_ca")]
+    data: Option<PathBuf>,
     #[arg(long, conflicts_with_all = ["backend", "bind", "mode", "target", "worker", "wireguard_endpoint", "dns_upstream", "body_limit"])]
     init_ca: bool,
     #[arg(long, default_value = "127.0.0.1:8080")]
@@ -54,9 +60,12 @@ async fn main() -> Result<()> {
     let backend = args.backend.context("--backend required")?;
     let token = std::env::var("ARCHIVEBOX_PROXY_BACKEND_TOKEN")?;
     let client = reqwest::Client::builder()
+        .unix_socket(args.backend_socket.context("--backend-socket required")?)
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(std::time::Duration::from_secs(120))
+        // A streamed download may legitimately last longer than two minutes.
+        // Bound stalled reads, not the lifetime of a transfer making progress.
+        .read_timeout(std::time::Duration::from_secs(120))
         .build()?;
     let intercept = InterceptConfig::new();
     // Enable before binding: no requests can escape the replay policy at startup.
@@ -91,6 +100,7 @@ async fn main() -> Result<()> {
         upstream_tls: UpstreamTlsConfig::default(),
         intercept: Some(intercept.clone()),
         body_capture_limit: Some(args.body_limit),
+        body_capture_directory: args.data,
         replay_rx: None,
     });
     let mut jobs = JoinSet::new();
@@ -188,7 +198,15 @@ async fn dispatch(
                 .error_for_status()?
                 .json()
                 .await?;
-            let decision = if let Some(uri) = answer["replay"].as_str() {
+            let decision = if answer["health"].as_bool().unwrap_or(false) {
+                InterceptDecision::Respond {
+                    status: 200,
+                    headers: serde_json::from_value(serde_json::json!([
+                        {"name": "Content-Type", "value": "application/json"}
+                    ]))?,
+                    body: bytes::Bytes::from_static(b"{\"status\":\"ok\"}\n"),
+                }
+            } else if let Some(uri) = answer["replay"].as_str() {
                 // Return bytes directly through the intercepted transport. URI
                 // rewrites cannot redirect a reverse HTTP/3 connection away from
                 // its configured origin, and replayed redirects must stay intact.
@@ -210,10 +228,21 @@ async fn dispatch(
                     }
                     // Metadata preserves original header bytes independently
                     // of the local HTTP server's header serialization.
-                    Ok::<_, anyhow::Error>(InterceptDecision::Respond {
+                    let length = replay.content_length();
+                    let stream = replay.bytes_stream().map(|chunk| {
+                        chunk
+                            .map(BodyFrame::Data)
+                            .map_err(|error| ProtocolError::new(ErrorKind::Io, error.to_string()))
+                    });
+                    let body = ProxyBody::new(stream).with_trailer_hint(false);
+                    let body = match length {
+                        Some(length) => body.with_exact_length(length),
+                        None => body,
+                    };
+                    Ok::<_, anyhow::Error>(InterceptDecision::RespondStream {
                         status: serde_json::from_value(answer["status"].clone())?,
                         headers: serde_json::from_value(answer["headers"].clone())?,
-                        body: replay.bytes().await?,
+                        body,
                     })
                 }
                 .await;
@@ -232,8 +261,13 @@ async fn dispatch(
                 }
             } else if answer["block"].as_bool().unwrap_or(false) {
                 InterceptDecision::Block {
-                    status: 504,
-                    body: bytes::Bytes::from_static(b"Archive replay miss"),
+                    status: serde_json::from_value(answer["status"].clone()).unwrap_or(504),
+                    body: bytes::Bytes::copy_from_slice(
+                        answer["error"]
+                            .as_str()
+                            .unwrap_or("Archive replay miss")
+                            .as_bytes(),
+                    ),
                 }
             } else {
                 InterceptDecision::Forward
@@ -244,11 +278,14 @@ async fn dispatch(
             let _ = intercept.resolve(id, decision);
         }
         other => {
+            let mut response_body = None;
             let event = match other {
                 ProxyEvent::RequestComplete {
                     id,
                     request,
                     response,
+                    body_file,
+                    cancelled,
                 } => {
                     // Replay is already persisted. The controller discards these
                     // events, so encoding the entire cached body as base64 and
@@ -260,24 +297,48 @@ async fn dispatch(
                     {
                         return Ok(());
                     }
+                    response_body = Some(if let Some(file) = body_file {
+                        let size = file.metadata()?.len();
+                        let mut file = tokio::fs::File::from_std(file.try_clone()?);
+                        tokio::io::AsyncSeekExt::rewind(&mut file).await?;
+                        let stream = tokio_util::io::ReaderStream::with_capacity(file, 128 * 1024);
+                        (reqwest::Body::wrap_stream(stream), size)
+                    } else {
+                        (
+                            reqwest::Body::from(response.body().clone()),
+                            response.body().len() as u64,
+                        )
+                    });
                     serde_json::json!({"RequestComplete": {
                         "id": id,
                         "request": request_json(&request)?,
                         "response": response_json(&response)?,
+                        "cancelled": cancelled,
                     }})
                 }
                 event => serde_json::to_value(event)?,
             };
-            client
+            let request = client
                 .post(format!("{backend}/event"))
                 .bearer_auth(token)
                 // This local authenticated header identifies the listener while
                 // preserving Proxelar's native event representation on disk.
-                .header("X-ArchiveBox-Proxy-Worker", worker.to_string())
-                .json(&event)
-                .send()
-                .await?
-                .error_for_status()?;
+                .header("X-ArchiveBox-Proxy-Worker", worker.to_string());
+            // Raw multipart streams the disk-backed capture without expanding
+            // it to base64 or building a second full JSON serialization buffer.
+            let request = if let Some((body, size)) = response_body {
+                request.multipart(
+                    reqwest::multipart::Form::new()
+                        .text("event", serde_json::to_string(&event)?)
+                        .part(
+                            "response",
+                            reqwest::multipart::Part::stream_with_length(body, size),
+                        ),
+                )
+            } else {
+                request.json(&event)
+            };
+            request.send().await?.error_for_status()?;
         }
     }
     Ok(())
@@ -310,7 +371,5 @@ fn response_json(response: &ProxiedResponse) -> Result<serde_json::Value> {
         response.body_metadata(),
         response.time(),
     );
-    let mut value = serde_json::to_value(metadata)?;
-    value["body"] = STANDARD.encode(response.body()).into();
-    Ok(value)
+    Ok(serde_json::to_value(metadata)?)
 }

@@ -77,6 +77,30 @@ For another device or a Wi-Fi hotspot, use this computer's LAN address, e.g. `--
 
 ArchiveBox's capture tools receive their proxy and certificate settings automatically.
 
+## Caching CI downloads
+
+Keep dependency downloads on a persistent disk and reuse them across jobs:
+
+```bash
+archivebox-proxy --http --bind 0.0.0.0 --port 8080 \
+  --data /mnt/scratch/archivebox-proxy --no-record --no-replay \
+  --cache-gb 100 --body-limit 1073741824 --cache-ttl 259200 \
+  --cache-key-headers '*' --cache-respect-headers \
+  --cache-exclude '^https://pypi\.org/simple/|/dists/(?!.*by-hash/)'
+```
+
+`--cache-key-headers '*'` separates responses by request headers, including cookies and authorization. `--cache-respect-headers` honors origin cache restrictions and credential expiry; `--cache-exclude` keeps mutable package indexes fresh. Captures and cached bodies use the `--data` disk; `--cache-gb` controls its size.
+
+Export the public CA with `archivebox-proxy --data /mnt/scratch/archivebox-proxy --export-ca > proxy-ca.pem`, copy it to your runners, and add it to their trusted certificates. Configure each job with your proxy's private-network address:
+
+```bash
+export HTTP_PROXY=http://proxy.internal:8080 HTTPS_PROXY=http://proxy.internal:8080
+export NO_PROXY=localhost,127.0.0.1,::1
+curl --cacert proxy-ca.pem https://pypi.org/simple/uv/
+```
+
+Use `--policy offline` to serve only previously cached requests, or `--worker-policy offline` to keep the main listener online and use port 8082 for offline tests. Check either listener with `curl --cacert proxy-ca.pem https://archivebox-proxy.localhost/health`.
+
 ## Modes
 
 One command selects how clients connect:
@@ -112,7 +136,7 @@ All three are enabled by default. Select a collection with `--archivebox PATH` f
 | `--policy replay` | Cache, including expired entries → archive → upstream |
 | `--policy offline` | Cache, including expired entries → archive → HTTP 504 on a miss |
 | `--cache-gb 50` | 50 GiB disk budget, least-recently-used eviction |
-| `--body-limit 67108864` | 64 MiB per request or response body |
+| `--body-limit 67108864` | 64 MiB per response; inspect up to 64 KiB of uploads |
 | `--data PATH` | Your user's application data directory |
 | `--port 8080` | Browser listener |
 | `--worker-port 8082` | Capture listener |

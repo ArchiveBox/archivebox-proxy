@@ -256,3 +256,60 @@ def test_export_missing_ca_fails_without_creating_data(tmp_path):
     assert b"Certificate not found:" in result.stderr
     assert b"ArchiveBox Proxy is ready" in result.stderr
     assert not data.exists()
+
+
+def test_offline_worker_and_public_destination_filter(tmp_path):
+    from test_proxy_live import Proxy
+
+    proxy = Proxy(
+        tmp_path / "ci",
+        "--no-record",
+        "--no-replay",
+        "--worker-policy",
+        "offline",
+        "--public-only",
+        "--cache-key-headers",
+        "*",
+    )
+    try:
+        for worker in (False, True):
+            _, payload = proxy.fetch(
+                "https://archivebox-proxy.localhost/health", worker=worker
+            )
+            assert json.loads(payload) == {"status": "ok"}
+        url = "https://news.ycombinator.com/y18.svg"
+        _, original = proxy.fetch(url)
+        proxy.wait_stored(url)
+        fields, replayed = proxy.fetch(url, worker=True)
+        assert b"x-archivebox-proxy-cache: HIT" in fields and replayed == original
+        for port, target, status in (
+            (proxy.port, "http://169.254.169.254/", "403"),
+            (proxy.port, "http://localhost/", "403"),
+            (proxy.worker, "https://httpbingo.org/get?offline-cache-miss", "504"),
+        ):
+            result = subprocess.run(
+                [
+                    "curl",
+                    "--silent",
+                    "--show-error",
+                    "--noproxy",
+                    "",
+                    "--proxy",
+                    f"http://127.0.0.1:{port}",
+                    "--max-time",
+                    "5",
+                    "--cacert",
+                    str(proxy.data / "ca/proxelar-ca.pem"),
+                    "--output",
+                    "/dev/null",
+                    "--write-out",
+                    "%{http_code}",
+                    target,
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert result.returncode == 0 and result.stdout == status, result
+    finally:
+        proxy.close()

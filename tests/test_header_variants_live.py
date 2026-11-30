@@ -1,0 +1,330 @@
+"""Exercise shared-cache identity and representation matching against live origins."""
+
+import gzip
+import json
+import subprocess
+from concurrent.futures import ThreadPoolExecutor
+
+from test_proxy_live import Proxy
+
+
+def test_concurrent_cookie_and_authorization_variants_are_isolated(tmp_path):
+    proxy = Proxy(
+        tmp_path / "identities",
+        "--cache-key-headers",
+        "*",
+        "--no-record",
+        "--no-replay",
+    )
+    url = "https://httpbingo.org/post"
+    variants = [
+        {
+            "Cookie": f"session=user-{cookie}; theme=dark",
+            "Authorization": f"Bearer token-{auth}",
+        }
+        for cookie in range(4)
+        for auth in range(2)
+    ]
+    try:
+
+        def fetch(index):
+            fields, payload = proxy.fetch(
+                url, payload="operation=inspect", headers=variants[index]
+            )
+            observed = json.loads(payload)
+            for name, value in variants[index].items():
+                assert observed["headers"][name] == [value]
+            assert observed["form"] == {"operation": ["inspect"]}
+            return index, fields, payload
+
+        with ThreadPoolExecutor(max_workers=32) as pool:
+            responses = list(pool.map(fetch, list(range(8)) * 4))
+        assert (
+            sum(
+                b"x-archivebox-proxy-cache: HIT" in fields for _, fields, _ in responses
+            )
+            == 24
+        )
+        for index in range(8):
+            bodies = {body for number, _, body in responses if number == index}
+            assert len(bodies) == 1
+            _, fields, replay = fetch(index)
+            assert b"x-archivebox-proxy-cache: HIT" in fields
+            assert replay in bodies
+    finally:
+        proxy.close()
+
+
+def test_duplicate_cookie_order_and_header_case_keep_matching_semantics(tmp_path):
+    proxy = Proxy(
+        tmp_path / "headers", "--cache-key-headers", "*", "--no-record", "--no-replay"
+    )
+    url = "https://httpbingo.org/headers"
+    try:
+        previous = None
+        for cookies in (
+            ["session=first", "session=second"],
+            ["session=second", "session=first"],
+        ):
+            fields, payload = proxy.fetch(
+                url, headers={"Cookie": cookies, "X-Variant": "MiXeD"}
+            )
+            assert b"x-archivebox-proxy-cache: HIT" not in fields
+            echoed = json.loads(payload)["headers"]
+            # HTTP/2 may split Cookie fields; the origin joins them with '; '.
+            # Preserve the duplicate cookie order that selects the session.
+            assert "; ".join(echoed["Cookie"]) == "; ".join(cookies)
+            assert echoed["X-Variant"] == ["MiXeD"]
+            assert payload != previous
+            proxy.wait_stored(url)
+            fields, replayed = proxy.fetch(
+                url, headers={"cookie": cookies, "x-variant": "MiXeD"}
+            )
+            assert b"x-archivebox-proxy-cache: HIT" in fields
+            assert replayed == payload
+            previous = payload
+    finally:
+        proxy.close()
+
+
+def test_range_gzip_and_head_replay_preserve_wire_representation(tmp_path):
+    proxy = Proxy(
+        tmp_path / "representations",
+        "--cache-key-headers",
+        "*",
+        "--no-record",
+        "--no-replay",
+    )
+    try:
+        for encoding in ("identity", "gzip"):
+            url = "https://httpbingo.org/gzip"
+            headers = {"Accept-Encoding": encoding}
+            fields, original = proxy.fetch(url, headers=headers)
+            assert b"x-archivebox-proxy-cache: HIT" not in fields
+            assert b"content-encoding: gzip" in fields
+            assert json.loads(gzip.decompress(original))["gzipped"] is True
+            proxy.wait_stored(url)
+            repeated, replayed = proxy.fetch(url, headers=headers)
+            assert b"x-archivebox-proxy-cache: HIT" in repeated
+            assert replayed == original
+
+        url = "https://httpbingo.org/range/4096"
+        originals = []
+        for byte_range, start, end in (
+            ("bytes=0-127", 0, 127),
+            ("bytes=128-255", 128, 255),
+            ("bytes=-128", 3968, 4095),
+        ):
+            fields, payload = proxy.fetch(url, headers={"Range": byte_range})
+            assert b"x-archivebox-proxy-cache: HIT" not in fields
+            assert fields.split(b"\r\n", 1)[0].split()[1] == b"206"
+            assert f"content-range: bytes {start}-{end}/4096".encode() in fields
+            assert len(payload) == 128
+            proxy.wait_stored(url)
+            fields, replayed = proxy.fetch(url, headers={"Range": byte_range})
+            assert b"x-archivebox-proxy-cache: HIT" in fields
+            assert replayed == payload
+            originals.append(payload)
+        assert originals[0] != originals[1]
+
+        command = [
+            "curl",
+            "--noproxy",
+            "",
+            "--fail",
+            "--silent",
+            "--show-error",
+            "--max-time",
+            "10",
+            "--proxy",
+            f"http://127.0.0.1:{proxy.port}",
+            "--cacert",
+            str(proxy.data / "ca/proxelar-ca.pem"),
+            "--head",
+            url,
+        ]
+        cold = subprocess.check_output(command)
+        assert b"x-archivebox-proxy-cache: HIT" not in cold
+        proxy.wait_stored(url, method="HEAD")
+        warm = subprocess.check_output(command)
+        assert b"x-archivebox-proxy-cache: HIT" in warm
+        assert b"content-length: 4096" in warm.lower()
+        assert warm.endswith(b"\r\n\r\n")
+    finally:
+        proxy.close()
+
+
+def test_http1_and_http2_share_identical_representations(tmp_path):
+    proxy = Proxy(
+        tmp_path / "protocols", "--cache-key-headers", "*", "--no-record", "--no-replay"
+    )
+    url = "https://httpbingo.org/gzip"
+    try:
+        bodies = []
+        for number, protocol in enumerate(("1.1", "2", "1.1", "2")):
+            target, fields = tmp_path / f"body-{number}", tmp_path / f"headers-{number}"
+            result = subprocess.run(
+                [
+                    "curl",
+                    "--noproxy",
+                    "",
+                    "--fail",
+                    "--silent",
+                    "--show-error",
+                    "--max-time",
+                    "10",
+                    "--http" + protocol,
+                    "--proxy",
+                    f"http://127.0.0.1:{proxy.port}",
+                    "--cacert",
+                    str(proxy.data / "ca/proxelar-ca.pem"),
+                    "--header",
+                    "Accept-Encoding: gzip",
+                    "--output",
+                    str(target),
+                    "--dump-header",
+                    str(fields),
+                    "--write-out",
+                    "%{http_version}",
+                    url,
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            assert result.stdout == protocol
+            body = target.read_bytes()
+            assert json.loads(gzip.decompress(body))["gzipped"] is True
+            bodies.append(body)
+            assert (
+                b"x-archivebox-proxy-cache: hit" in fields.read_bytes().lower()
+            ) == (number > 0)
+            if number == 0:
+                proxy.wait_stored(url)
+        assert len(set(bodies)) == 1
+    finally:
+        proxy.close()
+
+
+def test_respect_headers_excludes_control_responses_and_expired_credentials(tmp_path):
+    import sqlite3
+    import time
+    from urllib.parse import quote, urlencode
+
+    proxy = Proxy(
+        tmp_path / "restrictions",
+        "--cache-key-headers",
+        "*",
+        "--no-record",
+        "--no-replay",
+        "--cache-respect-headers",
+    )
+    restrictions = [
+        {"Cache-Control": "no-store"},
+        {"Cache-Control": "no-cache"},
+        {"Cache-Control": "private", "Set-Cookie": "session=temporary"},
+        {"Cache-Control": "max-age=0"},
+        {"Cache-Control": "max-age=3600,s-maxage=0"},
+        {"Cache-Control": "max-age=3600,max-age=60"},
+        {"Vary": "*"},
+        {"Vary": "Accept, *"},
+        {"x-xet-token-expiration": "1"},
+        {"x-xet-token-expiration": "invalid"},
+    ]
+    urls = [
+        "https://httpbingo.org/response-headers?" + urlencode(fields)
+        for fields in restrictions
+    ]
+    signatures = [
+        {"sig": "expired", "se": "2020-01-01T00:00:00Z"},
+        {
+            "X-Amz-Signature": "expired",
+            "X-Amz-Date": "20200101T000000Z",
+            "X-Amz-Expires": "60",
+        },
+        {
+            "X-Goog-Signature": "expired",
+            "X-Goog-Date": "20200101T000000Z",
+            "X-Goog-Expires": "60",
+        },
+        {"GoogleAccessId": "public-test", "Signature": "expired", "Expires": "1"},
+    ]
+    urls += [
+        "https://httpbingo.org/redirect-to?url="
+        + quote("https://httpbingo.org/get?" + urlencode(fields), safe="")
+        for fields in signatures
+    ]
+    try:
+        for url in urls:
+            fields, _ = proxy.fetch(url)
+            assert b"x-archivebox-proxy-cache: HIT" not in fields
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                log = proxy.log_path.read_text()
+                if any(
+                    " INFO UNCACHED " in line and line.endswith(" GET " + url)
+                    for line in log.splitlines()
+                ):
+                    break
+                time.sleep(0.01)
+            else:
+                raise AssertionError(log)
+            repeated, _ = proxy.fetch(url)
+            assert b"x-archivebox-proxy-cache: HIT" not in repeated
+        with sqlite3.connect(proxy.data / "cache.sqlite3") as db:
+            assert db.execute("SELECT count(*) FROM responses").fetchone()[0] == 0
+    finally:
+        proxy.close()
+
+
+def test_respect_headers_bounds_retention_and_old_cache_entries(tmp_path):
+    import sqlite3
+    import time
+    from datetime import UTC, datetime, timedelta
+    from urllib.parse import quote, urlencode
+
+    data = tmp_path / "retention"
+    url = "https://httpbingo.org/response-headers?Cache-Control=no-store"
+    proxy = Proxy(data, "--no-record", "--no-replay")
+    try:
+        proxy.fetch(url)
+        proxy.wait_stored(url)
+    finally:
+        proxy.close()
+    proxy = Proxy(
+        data,
+        "--no-record",
+        "--no-replay",
+        "--cache-respect-headers",
+        "--cache-ttl",
+        "259200",
+    )
+    try:
+        # Turning on HTTP cache restrictions also applies to previously saved
+        # entries; otherwise an old session would survive until its archive TTL.
+        fields, _ = proxy.fetch(url)
+        assert b"x-archivebox-proxy-cache: HIT" not in fields
+        deadline = datetime.now(UTC) + timedelta(seconds=120)
+        target = "https://httpbingo.org/get?" + urlencode(
+            {"sig": "public-test", "se": deadline.isoformat()}
+        )
+        redirect = "https://httpbingo.org/redirect-to?url=" + quote(target, safe="")
+        proxy.fetch(redirect)
+        proxy.wait_stored(redirect)
+        fields, _ = proxy.fetch(redirect)
+        assert b"x-archivebox-proxy-cache: HIT" in fields
+        with sqlite3.connect(data / "cache.sqlite3") as db:
+            expiry = db.execute(
+                "SELECT expires FROM responses WHERE status=302"
+            ).fetchone()[0]
+        assert time.time() < expiry <= deadline.timestamp()
+        fresh = "https://httpbingo.org/response-headers?Cache-Control=max-age%3D600"
+        proxy.fetch(fresh)
+        proxy.wait_stored(fresh)
+        with sqlite3.connect(data / "cache.sqlite3") as db:
+            expiry = db.execute(
+                "SELECT expires FROM responses WHERE status=200 ORDER BY rowid DESC LIMIT 1"
+            ).fetchone()[0]
+        assert 590 < expiry - time.time() <= 600
+    finally:
+        proxy.close()

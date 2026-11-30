@@ -280,3 +280,75 @@ def test_local_replay_failure_does_not_replace_origin_response(tmp_path):
         assert db.execute(
             "SELECT status FROM responses WHERE key=?", (key,)
         ).fetchone() == (200,)
+
+
+def test_large_download_and_parallel_replay_use_bounded_memory(tmp_path):
+    import hashlib
+    import threading
+
+    url = "https://storage.googleapis.com/chrome-for-testing-public/157.0.8103.38/linux64/chrome-linux64.zip"
+    digest = "8cdeb344e9b2cefe59f4aea8d1d93d5d93054c03cde217665c16fc1f62e72a66"
+    proxy = Proxy(
+        tmp_path / "large", "--no-record", "--no-replay", "--body-limit", "1073741824"
+    )
+    stop = threading.Event()
+    samples = []
+
+    def monitor():
+        # Measure the shipped CLI and both native listener processes. File-backed
+        # page cache is reclaimable; process RSS exposes whole-body heap copies.
+        while not stop.is_set():
+            rows = [
+                [int(value) for value in line.split()]
+                for line in subprocess.check_output(
+                    ["ps", "-axo", "pid=,ppid=,rss="], text=True
+                ).splitlines()
+            ]
+            pids = {proxy.process.pid}
+            while children := {pid for pid, parent, _ in rows if parent in pids} - pids:
+                pids.update(children)
+            samples.append(sum(rss for pid, _, rss in rows if pid in pids) * 1024)
+            stop.wait(0.05)
+
+    def download(name):
+        target = tmp_path / name
+        fields = tmp_path / (name + ".headers")
+        subprocess.run(
+            [
+                "curl",
+                "--noproxy",
+                "",
+                "--fail",
+                "--silent",
+                "--show-error",
+                "--max-time",
+                "30",
+                "--proxy",
+                f"http://127.0.0.1:{proxy.port}",
+                "--cacert",
+                str(proxy.data / "ca/proxelar-ca.pem"),
+                "--dump-header",
+                str(fields),
+                "--output",
+                str(target),
+                url,
+            ],
+            check=True,
+        )
+        with target.open("rb") as stream:
+            assert hashlib.file_digest(stream, "sha256").hexdigest() == digest
+        return fields.read_text().lower()
+
+    monitor_thread = threading.Thread(target=monitor)
+    monitor_thread.start()
+    try:
+        assert "x-archivebox-proxy-cache: hit" not in download("cold")
+        proxy.wait_stored(url)
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            results = list(pool.map(download, [f"warm-{i}" for i in range(4)]))
+        assert all("x-archivebox-proxy-cache: hit" in fields for fields in results)
+        assert samples and max(samples) < 256 * 1024**2, max(samples, default=0)
+    finally:
+        stop.set()
+        monitor_thread.join()
+        proxy.close()

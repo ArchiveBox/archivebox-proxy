@@ -16,6 +16,7 @@ import signal
 import ssl
 import subprocess
 import sys
+import tempfile
 from importlib.metadata import version
 from logging.handlers import QueueHandler, QueueListener, RotatingFileHandler
 from pathlib import Path
@@ -198,6 +199,23 @@ def parser():
         help="Response lookup policy (default: auto)",
     )
     cache.add_argument(
+        "--worker-policy",
+        choices=["auto", "record", "replay", "offline"],
+        help="Lookup policy for the capture listener (default: same as --policy)",
+    )
+    connection.add_argument(
+        "--public-only",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Reject private IP literals, local hostnames, and non-web ports",
+    )
+    cache.add_argument(
+        "--cache-respect-headers",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Honor origin cache restrictions and expiring credentials",
+    )
+    cache.add_argument(
         "--cache-ttl",
         type=int,
         default=86400,
@@ -255,7 +273,7 @@ def parser():
         type=int,
         default=64 * 1024**2,
         metavar="BYTES",
-        help="Maximum captured request/response size (default: 64 MiB)",
+        help="Maximum captured response size (default: 64 MiB)",
     )
     advanced.add_argument(
         "--verbose",
@@ -527,8 +545,11 @@ async def serve(args):
         token,
         archive=args.archive,
         policy=args.policy,
+        worker_policy=args.worker_policy,
+        public_only=args.public_only,
         max_bytes=int(args.cache_gb * 1024**3),
         cache_ttl=args.cache_ttl,
+        cache_respect_headers=args.cache_respect_headers,
         cache_key_headers="*"
         if args.cache_key_headers.strip() == "*"
         else [
@@ -544,6 +565,10 @@ async def serve(args):
         hooks=hooks,
         hook_cwd=args.archivebox_dir.resolve() if args.archivebox_dir else None,
     )
+    # Unix sockets keep local replay queues bounded instead of Linux TCP
+    # autotuning multiple MiB per simultaneous cached download. A private short
+    # pathname also works when --data exceeds the platform's sun_path limit.
+    backend = tempfile.TemporaryDirectory(prefix="archivebox-proxy-", dir="/tmp")
     runner = web.AppRunner(controller.app())
     processes, tasks, log_tasks = [], [], []
     stop = asyncio.Event()
@@ -554,10 +579,10 @@ async def serve(args):
         if args.replay:
             await asyncio.to_thread(controller.archive.refresh)
         await runner.setup()
-        site = web.TCPSite(runner, "127.0.0.1", 0)
+        backend_socket = str(Path(backend.name) / "controller.sock")
+        site = web.UnixSite(runner, backend_socket)
         await site.start()
-        port = site._server.sockets[0].getsockname()[1]
-        controller.base = f"http://127.0.0.1:{port}"
+        controller.base = "http://localhost"
         # The worker always initializes the shared CA first, including when the
         # visitor listener is DNS/UDP and would never initialize a CA itself.
         for mode, bind, port, worker in [
@@ -568,8 +593,12 @@ async def serve(args):
                 args.engine,
                 "--backend",
                 controller.base,
+                "--backend-socket",
+                backend_socket,
                 "--ca-dir",
                 str(ca_dir),
+                "--data",
+                str(args.data),
                 "--bind",
                 address(bind, port),
                 "--mode",
@@ -651,6 +680,7 @@ async def serve(args):
         await asyncio.gather(*tasks[2:], return_exceptions=True)
         await asyncio.gather(*log_tasks, return_exceptions=True)
         await runner.cleanup()
+        backend.cleanup()
         # Cancelling an asyncio.to_thread await does not stop its SQLite/file
         # work. Let maintenance and request threads finish before closing DBs.
         await loop.shutdown_default_executor()
@@ -722,11 +752,22 @@ def main():
             raise SystemExit(f"Could not export certificate: {exc}") from exc
         return
     for action in options._actions:
-        if action.choices and getattr(args, action.dest) not in action.choices:
+        if (
+            action.choices
+            and getattr(args, action.dest) is not None
+            and getattr(args, action.dest) not in action.choices
+        ):
             options.error(
                 f"PROXY_{action.dest.upper()} must be one of: {', '.join(action.choices)}"
             )
-    for name in ("record", "cache", "replay", "verbose"):
+    for name in (
+        "record",
+        "cache",
+        "replay",
+        "verbose",
+        "public_only",
+        "cache_respect_headers",
+    ):
         value = getattr(args, name)
         if isinstance(value, str):
             if value.lower() not in (

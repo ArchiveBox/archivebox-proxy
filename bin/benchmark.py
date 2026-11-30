@@ -56,6 +56,10 @@ def main():
         )
         return int(values["usage_usec"]) / 1e6
 
+    def digest(path):
+        with path.open("rb") as stream:
+            return hashlib.file_digest(stream, "sha256").hexdigest()
+
     def fetch(name, url, *extra, timeout=30):
         target = args.output / name
         response = subprocess.run(
@@ -93,14 +97,14 @@ def main():
                 if ":" in line:
                     key, value = line.split(":", 1)
                     fields[key.lower()] = value.strip()
-        payload = target.read_bytes() if target.exists() else b""
+        exists = target.exists()
         return {
             "name": name,
             "exit": response.returncode,
             "status": data.get("http_code"),
             "seconds": data.get("time_total"),
-            "bytes": len(payload),
-            "sha256": hashlib.sha256(payload).hexdigest(),
+            "bytes": target.stat().st_size if exists else 0,
+            "sha256": digest(target) if exists else hashlib.sha256(b"").hexdigest(),
             "cache": fields.get(
                 "x-ci-cache", fields.get("x-archivebox-proxy-cache", "")
             ),
