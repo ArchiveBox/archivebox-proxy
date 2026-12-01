@@ -26,3 +26,4 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 futures-util = "0.3"
 proxelar-proto = { git = "https://github.com/emanuele-em/proxelar", rev = "91bf33d21c6ff6daa984979310e9b54795f70e4c" }
 tokio-util = { version = "0.7", features = ["io"] }
+sha2 = "0.10"

@@ -8,9 +8,10 @@ import os
 import re
 import shutil
 import sqlite3
+import tempfile
 import threading
 import time
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from pathlib import Path
@@ -239,7 +240,10 @@ class Cache:
         self.files_lock = threading.RLock()
         self.db = sqlite3.connect(self.root / "cache.sqlite3", check_same_thread=False)
         self.db.execute("PRAGMA journal_mode=WAL")
-        self.db.execute("PRAGMA synchronous=FULL")
+        # Response metadata is disposable. Avoid durable journal flushes for a
+        # cache that can fetch missing entries again after a crash.
+        self.db.execute("PRAGMA synchronous=OFF")
+        self.used = {}
         self.db.execute(
             "CREATE TABLE IF NOT EXISTS responses (key TEXT PRIMARY KEY, filename TEXT, status INTEGER, headers TEXT, size INTEGER, expires REAL, used REAL)"
         )
@@ -257,7 +261,7 @@ class Cache:
 
     def get(self, key, historical=False, method="GET", *, open_body=False):
         # Publication, opening, and eviction are serialized separately from the
-        # database. Large writes/fsync never take either lock. An opened replay
+        # database. Large writes never take either lock. An opened replay
         # stays readable if later eviction unlinks its body.
         with self.files_lock:
             with self.lock:
@@ -265,18 +269,18 @@ class Cache:
                     "SELECT filename,status,headers,size,expires FROM responses WHERE key=?",
                     (key,),
                 ).fetchone()
-            if not row or (not historical and row[4] <= time.time()):
+            if not row:
                 return None
+            now = time.time()
             path = self.blobs / row[0]
             fields = json.loads(row[2])
-            if (
-                self.respect_headers
-                and not historical
-                and expiry(
-                    fields, time.time(), self.ttl, respect_headers=True, status=row[1]
+            deadline = None if historical else row[4]
+            if self.respect_headers and not historical:
+                deadline = min(
+                    deadline,
+                    expiry(fields, now, self.ttl, respect_headers=True, status=row[1]),
                 )
-                <= time.time()
-            ):
+            if deadline is not None and deadline <= now:
                 return None
             stream = None
             try:
@@ -294,10 +298,11 @@ class Cache:
                     self.db.commit()
                 return None
             with self.lock:
-                self.db.execute(
-                    "UPDATE responses SET used=? WHERE key=?", (time.time(), key)
-                )
-                self.db.commit()
+                # Approximate recency is enough for eviction. Bound bookkeeping
+                # independently of total cache size and write it in prune's batch.
+                self.used[key] = now
+                if len(self.used) > 4096:
+                    self.used.pop(next(iter(self.used)))
             result = {
                 "path": path,
                 "status": row[1],
@@ -306,12 +311,44 @@ class Cache:
             }
             if open_body:
                 result["stream"] = stream
+                # Python decides matching/freshness; native replay may reuse
+                # this metadata briefly without synchronizing each cache hit.
+                result["cache"] = {"filename": row[0], "deadline": deadline}
             else:
                 stream.close()
             return result
 
-    def put(self, key, status, fields, payload, method="GET"):
+    @contextmanager
+    def stage(self):
+        # Acquire the advisory lock before prune can see the new file. The same
+        # staging inode can receive a streamed capture and then be published,
+        # avoiding a second complete disk copy. SIGKILL releases the lock so
+        # ordinary pruning can remove an abandoned file after a restart.
+        with ExitStack() as cleanup:
+            with self.files_lock:
+                staged = cleanup.enter_context(
+                    tempfile.NamedTemporaryFile(
+                        dir=self.root, prefix=".tmp-", delete=False
+                    )
+                )
+                cleanup.callback(Path(staged.name).unlink, missing_ok=True)
+                fcntl.flock(staged.fileno(), fcntl.LOCK_EX)
+            yield staged
+
+    def put(self, key, status, fields, payload, method="GET", *, staged=False):
         stream = hasattr(payload, "read")
+        if staged:
+            # Adoption is explicit: ordinary caller-owned files must never be
+            # renamed or deleted. Only a matching open staging inode is eligible.
+            temp = Path(payload.name) if stream else None
+            if (
+                temp is None
+                or temp.parent != self.root
+                or not temp.name.startswith(".tmp-")
+                or not os.path.samestat(temp.stat(), os.fstat(payload.fileno()))
+            ):
+                raise ValueError("Payload is not an open cache staging file")
+            payload.flush()
         size = os.fstat(payload.fileno()).st_size if stream else len(payload)
         if (
             status < 200
@@ -332,8 +369,6 @@ class Cache:
         else:
             name = hashlib.sha256(payload).hexdigest()
         path = self.blobs / name
-        import tempfile
-
         metadata = (
             key,
             name,
@@ -346,7 +381,7 @@ class Cache:
         with ExitStack() as staging:
             with self.files_lock:
                 # Content-addressed bodies are immutable. A second URL or concurrent
-                # capture may reuse the bytes without another disk write or fsync.
+                # capture may reuse the bytes without another disk write.
                 if path.is_file() and path.stat().st_size == size:
                     with self.lock:
                         self.db.execute(
@@ -355,27 +390,18 @@ class Cache:
                         )
                         self.db.commit()
                     return True
-                # Acquire the advisory lock before prune can see a new staging file.
-                # Kernel locks disappear on SIGKILL, including across container
-                # restarts that reuse the same PID, so cleanup needs no PID guesses.
-                staged = staging.enter_context(
-                    tempfile.NamedTemporaryFile(
-                        dir=self.root, prefix=".tmp-", delete=False
-                    )
-                )
-                fcntl.flock(staged.fileno(), fcntl.LOCK_EX)
+                f = payload if staged else staging.enter_context(self.stage())
             # Staging files live outside bodies/ so pruning cannot remove an active
             # writer. Publish complete bytes and metadata together under files_lock;
-            # neither disk writes nor fsync hold SQLite's lock or a transaction.
-            f = staged
+            # disk writes never hold SQLite's lock or a transaction.
             temp = Path(f.name)
             try:
-                if stream:
-                    shutil.copyfileobj(payload, f, 128 * 1024)
-                else:
-                    f.write(payload)
+                if not staged:
+                    if stream:
+                        shutil.copyfileobj(payload, f, 128 * 1024)
+                    else:
+                        f.write(payload)
                 f.flush()
-                os.fsync(f.fileno())
                 with self.files_lock:
                     # A concurrent writer may have published the same digest
                     # while this one staged it; keep that existing complete file.
@@ -394,6 +420,12 @@ class Cache:
     def prune(self):
         with self.files_lock:
             with self.lock:
+                self.db.executemany(
+                    "UPDATE responses SET used=? WHERE key=?",
+                    [(used, key) for key, used in self.used.items()],
+                )
+                self.used.clear()
+                self.db.commit()
                 rows = self.db.execute(
                     "SELECT key,filename,size,status,headers FROM responses ORDER BY used DESC"
                 ).fetchall()

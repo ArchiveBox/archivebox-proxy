@@ -487,3 +487,35 @@ def test_controller_restart_fails_lookup_closed_without_stopping_engine(tmp_path
     # can exceed this. Match the CLI's existing short private socket directory.
     with tempfile.TemporaryDirectory(prefix="abx-rpc-", dir="/tmp") as temporary:
         asyncio.run(scenario(Path(temporary) / "controller.sock"))
+
+
+def test_concurrent_response_spools_flush_before_replay(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    proxy = Proxy(tmp_path / "flush", "--no-record", "--no-replay")
+    sizes = (65535, 65536, 65537, 100000)
+    urls = [f"https://httpbingo.org/bytes/{size}?seed=42" for size in sizes]
+    try:
+
+        def fetch(url):
+            return subprocess.run(curl(proxy, url), capture_output=True, check=False)
+
+        # Concurrent real responses exercise partial and exact buffer endings.
+        # Compare the later cache HIT byte-for-byte, not just its advertised
+        # length: a completion emitted before the final flush loses tail bytes.
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            results = list(pool.map(fetch, urls))
+        for url, size, result in zip(urls, sizes, results):
+            assert result.returncode == 0, result.stderr
+            assert len(result.stdout) == size
+            proxy.wait_stored(url)
+        for url, result in zip(urls, results):
+            fields, replayed = proxy.fetch(url)
+            assert b"x-archivebox-proxy-cache: HIT" in fields
+            assert replayed == result.stdout
+        with sqlite3.connect(proxy.data / "cache.sqlite3") as db:
+            assert [
+                row[0] for row in db.execute("SELECT size FROM responses ORDER BY size")
+            ] == list(sizes)
+    finally:
+        proxy.close()

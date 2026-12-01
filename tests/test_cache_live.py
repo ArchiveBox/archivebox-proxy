@@ -258,6 +258,9 @@ def test_local_replay_failure_does_not_replace_origin_response(tmp_path):
             str(proxy.data / "ca/proxelar-ca.pem"),
             "--include",
         ]
+        # The cache deliberately allows one second of stale native metadata.
+        # Once it expires, corrupt persistent headers must still fail safely.
+        time.sleep(1.05)
         failure = subprocess.run(command + [url], capture_output=True, check=True)
         assert b"504" in failure.stdout
         assert b"x-archivebox-proxy-cache: ERROR" in failure.stdout
@@ -351,4 +354,84 @@ def test_large_download_and_parallel_replay_use_bounded_memory(tmp_path):
     finally:
         stop.set()
         monitor_thread.join()
+        proxy.close()
+
+
+def test_concurrent_replay_burst_keeps_controller_connections_available(tmp_path):
+    proxy = Proxy(tmp_path / "burst", "--no-record", "--no-replay")
+    url = "https://news.ycombinator.com/y18.svg"
+    try:
+        _, original = proxy.fetch(url)
+        proxy.wait_stored(url)
+        config = tmp_path / "curl.conf"
+        config.write_text(
+            "".join(
+                f'url = "{url}"\noutput = "{tmp_path / str(index)}"\n'
+                for index in range(512)
+            )
+        )
+        # One real curl process opens the burst without hundreds of load-generator
+        # processes competing with the proxy. The old 128-entry internal Unix
+        # accept queue returned EAGAIN under this concurrency on constrained Linux.
+        result = subprocess.run(
+            [
+                "curl",
+                "--parallel",
+                "--parallel-immediate",
+                "--parallel-max",
+                "512",
+                "--http1.1",
+                "--silent",
+                "--show-error",
+                "--fail",
+                "--noproxy",
+                "",
+                "--max-time",
+                "30",
+                "--proxy",
+                f"http://127.0.0.1:{proxy.port}",
+                "--cacert",
+                str(proxy.data / "ca/proxelar-ca.pem"),
+                "--write-out",
+                "%{http_code} %header{x-archivebox-proxy-cache}\\n",
+                "--config",
+                str(config),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.splitlines() == ["200 HIT"] * 512
+        assert all(
+            (tmp_path / str(index)).read_bytes() == original for index in range(512)
+        )
+        assert proxy.process.poll() is None
+    finally:
+        proxy.close()
+
+
+def test_native_replay_refreshes_metadata_after_recording(tmp_path):
+    proxy = Proxy(
+        tmp_path / "refresh", "--no-record", "--no-replay", "--worker-policy", "record"
+    )
+    url = "https://httpbingo.org/uuid"
+    try:
+        _, original = proxy.fetch(url)
+        proxy.wait_stored(url)
+        for _ in range(2):
+            fields, cached = proxy.fetch(url)
+            assert b"x-archivebox-proxy-cache: HIT" in fields
+            assert cached == original
+        fields, refreshed = proxy.fetch(url, worker=True)
+        assert b"x-archivebox-proxy-cache: HIT" not in fields
+        assert json.loads(refreshed)["uuid"] != json.loads(original)["uuid"]
+        proxy.wait_stored(url, worker=True)
+        # Native metadata deliberately permits a one-second stale window. Test
+        # the real refresh deadline instead of forcing per-hit synchronization.
+        time.sleep(1.05)
+        fields, cached = proxy.fetch(url)
+        assert b"x-archivebox-proxy-cache: HIT" in fields
+        assert cached == refreshed
+    finally:
         proxy.close()

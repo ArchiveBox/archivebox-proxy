@@ -99,7 +99,7 @@ export NO_PROXY=localhost,127.0.0.1,::1
 curl --cacert proxy-ca.pem https://pypi.org/simple/uv/
 ```
 
-Use `--policy offline` to serve only previously cached requests, or `--worker-policy offline` to keep the main listener online and use port 8082 for offline tests. Check either listener with `curl --cacert proxy-ca.pem https://archivebox-proxy.localhost/health`.
+Use `--policy offline` to serve only previously cached requests, or `--worker-policy offline` to keep the main listener online and use port 8082 for offline tests. Check either listener with `curl --noproxy '' --cacert proxy-ca.pem https://archivebox-proxy.localhost/health`.
 
 ## Modes
 

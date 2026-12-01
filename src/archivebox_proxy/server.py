@@ -7,7 +7,6 @@ import json
 import logging
 import os
 import secrets
-import tempfile
 import time
 from collections import Counter
 from contextlib import ExitStack
@@ -123,12 +122,13 @@ class Controller:
         source = "worker" if envelope.get("worker") else "visitor"
         request_id = envelope.get("id", "-")
         hs = {k.lower(): v for k, v in headers(request)}
-        if (
+        record_navigation = (
             self.record
             and not envelope.get("worker")
             and hs.get("sec-fetch-mode") == "navigate"
             and hs.get("sec-fetch-dest") == "document"
-        ):
+        )
+        if record_navigation:
             if self.hooks:
                 await asyncio.to_thread(self.cache.enqueue, request["uri"])
             await self.log_event(
@@ -165,7 +165,7 @@ class Controller:
             LOG.info(
                 "HIT %s %s %s %s", source, request_id, request["method"], request["uri"]
             )
-            return await self.replay(req, hit, request["method"])
+            return await self.replay(req, hit, request["method"], record_navigation)
         if self.archive_replay and policy != "record":
             # Archive lookup can seek/decompress a WACZ on slow storage. Keep
             # that work outside the cache lock so existing hits remain fast.
@@ -209,7 +209,9 @@ class Controller:
                         request["method"],
                         request["uri"],
                     )
-                    return await self.replay(req, hit, request["method"])
+                    return await self.replay(
+                        req, hit, request["method"], record_navigation
+                    )
         if self.caching and policy == "auto":
             while True:
                 pending = self.pending.get(key)
@@ -229,7 +231,9 @@ class Controller:
                     self.cache.get, key, method=request["method"], open_body=True
                 )
                 if hit:
-                    return await self.replay(req, hit, request["method"])
+                    return await self.replay(
+                        req, hit, request["method"], record_navigation
+                    )
                 if outcome != "cancelled":
                     break
                 # A cancelled client did not finish the shared fill. Elect one
@@ -268,9 +272,7 @@ class Controller:
                     raise web.HTTPBadRequest(text="Missing response body")
                 # Bound memory while the engine streams its anonymous capture.
                 # Closing this file also cleans up cancelled or failed transfers.
-                payload = staging.enter_context(
-                    tempfile.TemporaryFile(dir=self.cache.root)
-                )
+                payload = staging.enter_context(self.cache.stage())
                 size = 0
                 buffered = bytearray()
                 while chunk := await part.read_chunk(128 * 1024):
@@ -291,7 +293,9 @@ class Controller:
                 await asyncio.to_thread(payload.flush)
             else:
                 event = await asyncio.to_thread(json.loads, await req.read())
-            if "RequestComplete" in event:
+            if "hit" in event:
+                self.stats["hit"] += int(event["hit"])
+            elif "RequestComplete" in event:
                 flow = event["RequestComplete"]
                 source = (
                     "worker"
@@ -362,6 +366,7 @@ class Controller:
                             headers(response),
                             payload if payload is not None else body(response),
                             request["method"],
+                            staged=payload is not None,
                         )
                     )
                     self.stats["stored" if stored else "uncacheable"] += 1
@@ -389,7 +394,7 @@ class Controller:
                 await self.log_event(self.cache.root / "events.jsonl", event)
             return web.Response(status=204)
 
-    async def replay(self, req, hit, method):
+    async def replay(self, req, hit, method, record_navigation):
         # Return metadata and the open disk stream in the same lookup response.
         # This removes a second RPC and ticket lifetime without reopening a path
         # that eviction could unlink between lookup and delivery.
@@ -410,13 +415,12 @@ class Controller:
                     {"name": name, "value_base64": base64.b64encode(raw).decode()}
                 )
             size = 0 if method == "HEAD" else hit["size"]
-            metadata = (
-                json.dumps(
-                    {"status": hit["status"], "headers": encoded, "size": size},
-                    separators=(",", ":"),
-                ).encode()
-                + b"\n"
-            )
+            metadata = {"status": hit["status"], "headers": encoded, "size": size}
+            # Navigation logging and hooks must execute for every actual visit.
+            # Anonymous archive streams have no persistent row to validate.
+            if not record_navigation and "cache" in hit:
+                metadata["cache"] = hit["cache"]
+            metadata = json.dumps(metadata, separators=(",", ":")).encode() + b"\n"
             # Original headers remain opaque metadata: local HTTP serialization
             # must not change duplicate values, obs-text, redirects, or HEAD size.
             response = web.StreamResponse(

@@ -1,0 +1,100 @@
+--- a/proxyapi/src/proxy/mod.rs
++++ b/proxyapi/src/proxy/mod.rs
+@@ -16,7 +16,7 @@
+ 
+ use http::Uri;
+ use proxyapi_models::ProxiedRequest;
+-use tokio::net::{TcpListener, TcpStream};
++use tokio::net::{TcpListener, TcpSocket, TcpStream};
+ #[cfg(unix)]
+ use tokio::net::{UnixListener, UnixStream};
+ use tokio::sync::mpsc;
+@@ -192,6 +192,9 @@
+         match self {
+             Self::Tcp(listener) => {
+                 let (stream, address) = listener.accept().await?;
++                // HTTP heads and streamed bodies are separate writes. Do not
++                // delay a short body waiting for acknowledgment of its head.
++                stream.set_nodelay(true)?;
+                 Ok((ClientStream::Tcp(stream), ClientInfo::Ip(address)))
+             }
+             #[cfg(unix)]
+@@ -343,7 +346,7 @@
+         }
+ 
+         let listener = if listener_plan.tcp {
+-            Some(TcpListener::bind(self.config.addr).await?)
++            Some(bind_tcp(self.config.addr)?)
+         } else {
+             None
+         };
+@@ -526,7 +529,7 @@
+         handler: H,
+         shutdown: impl Future<Output = ()>,
+     ) -> Result<(), Error> {
+-        let listener = TcpListener::bind(self.config.addr).await?;
++        let listener = bind_tcp(self.config.addr)?;
+         self.serve_with_handler(listener, handler, shutdown).await
+     }
+ 
+@@ -731,9 +734,30 @@
+     }
+ }
+ 
++fn bind_tcp(address: SocketAddr) -> std::io::Result<TcpListener> {
++    let socket = if address.is_ipv4() {
++        TcpSocket::new_v4()?
++    } else {
++        TcpSocket::new_v6()?
++    };
++    socket.set_reuseaddr(true)?;
++    socket.bind(address)?;
++    // The default 128-entry accept queue overflowed during a measured burst of
++    // 512 TLS clients, although the same established connections worked. Leave
++    // room for connection bursts while Tokio accepts and schedules handshakes;
++    // the kernel still applies its own somaxconn limit.
++    socket.listen(4096)
++}
++
+ async fn accept_tcp(listener: Option<&TcpListener>) -> std::io::Result<(TcpStream, SocketAddr)> {
+     match listener {
+-        Some(listener) => listener.accept().await,
++        Some(listener) => {
++            let (stream, address) = listener.accept().await?;
++            // HTTP heads and streamed bodies are separate writes. Do not
++            // delay a short body waiting for acknowledgment of its head.
++            stream.set_nodelay(true)?;
++            Ok((stream, address))
++        }
+         None => std::future::pending().await,
+     }
+ }
+--- a/proxyapi/src/proxy/outbound.rs
++++ b/proxyapi/src/proxy/outbound.rs
+@@ -115,6 +115,8 @@
+             match connector {
+                 Self::Direct => {
+                     let stream = TcpStream::connect(authority.as_str()).await?;
++                    // Streamed requests may write their head and body apart.
++                    stream.set_nodelay(true)?;
+                     Ok(Rewind::new(stream))
+                 }
+                 Self::Http(proxy) => connect_http_proxy(proxy, authority).await,
+@@ -133,6 +135,8 @@
+         .authority()
+         .ok_or_else(|| invalid_input("HTTP proxy has no authority"))?;
+     let mut stream = TcpStream::connect(proxy_authority.as_str()).await?;
++    // Tunnel handshakes and subsequent HTTP writes should not wait for Nagle.
++    stream.set_nodelay(true)?;
+     let mut request = format!(
+         "CONNECT {destination} HTTP/1.1\r\nHost: {destination}\r\nProxy-Connection: keep-alive\r\n"
+     );
+@@ -197,6 +201,8 @@
+         .authority()
+         .ok_or_else(|| invalid_input("SOCKS5 proxy has no authority"))?;
+     let mut stream = TcpStream::connect(proxy_authority.as_str()).await?;
++    // Tunnel handshakes and subsequent HTTP writes should not wait for Nagle.
++    stream.set_nodelay(true)?;
+     let authenticated = proxy.username.is_some();
+     if authenticated {
+         stream.write_all(&[5, 2, 0, 2]).await?;

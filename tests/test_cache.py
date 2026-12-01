@@ -72,6 +72,52 @@ def test_open_replay_survives_eviction(tmp_path):
     cache.close()
 
 
+def test_streamed_capture_publishes_its_locked_staging_inode(tmp_path):
+    import os
+
+    cache = Cache(tmp_path)
+    try:
+        with cache.stage() as payload:
+            payload.write(PAYLOAD)
+            payload.flush()
+            temporary = Path(payload.name)
+            original = os.fstat(payload.fileno())
+            cache.prune()
+            assert temporary.exists()
+            assert cache.put("streamed", 200, [], payload, staged=True)
+            hit = cache.get("streamed", open_body=True)
+            with hit["stream"] as content:
+                assert os.path.samestat(original, os.fstat(content.fileno()))
+                assert content.read() == PAYLOAD
+            assert not temporary.exists()
+        assert not list(tmp_path.glob(".tmp-*"))
+    finally:
+        cache.close()
+
+
+def test_staging_cleanup_after_publication_database_error(tmp_path):
+    import pytest
+
+    cache = Cache(tmp_path)
+    try:
+        # SQLite itself rejects publication; a failed transaction must not leave
+        # a locked staging file or expose an uncommitted response as a cache HIT.
+        cache.db.execute("PRAGMA query_only=ON")
+        with (
+            pytest.raises(sqlite3.OperationalError, match="readonly"),
+            cache.stage() as payload,
+        ):
+            payload.write(PAYLOAD)
+            cache.put("failed", 200, [], payload, staged=True)
+        assert not list(tmp_path.glob(".tmp-*"))
+        assert cache.get("failed") is None
+        cache.db.execute("PRAGMA query_only=OFF")
+        cache.prune()
+        assert not list(cache.blobs.iterdir())
+    finally:
+        cache.close()
+
+
 def test_requeue_clears_failure_and_preserves_inflight_work(tmp_path):
     cache = Cache(tmp_path)
     cache.enqueue(URL)
@@ -159,12 +205,11 @@ def test_prune_cleans_killed_writer_staging_but_preserves_live_writer(tmp_path):
             sys.executable,
             "-c",
             (
-                "import fcntl,sys,tempfile; from pathlib import Path; "
-                "f=tempfile.NamedTemporaryFile(dir=sys.argv[1], "
-                "prefix='.tmp-', delete=False); "
-                "fcntl.flock(f.fileno(),fcntl.LOCK_EX); "
-                "f.write(Path(sys.argv[2]).read_bytes()); f.flush(); "
-                "print(f.name,flush=True); sys.stdin.read()"
+                "import sys\nfrom pathlib import Path\n"
+                "from archivebox_proxy.cache import Cache\n"
+                "with Cache(sys.argv[1]).stage() as f:\n"
+                "    f.write(Path(sys.argv[2]).read_bytes()); f.flush()\n"
+                "    print(f.name,flush=True); sys.stdin.read()\n"
             ),
             str(tmp_path),
             str(next((FIXTURES / "responses/all").iterdir())),

@@ -1,5 +1,7 @@
 //! Proxelar owns every network protocol and certificate operation. The controller
 //! decides replay at request interception and commits complete capture events.
+mod cache;
+
 use anyhow::{Context, Result, bail};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use clap::Parser;
@@ -44,6 +46,9 @@ struct Args {
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
+        .without_time()
+        .with_target(false)
+        .with_ansi(false)
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
     let args = Args::parse();
@@ -59,8 +64,13 @@ async fn main() -> Result<()> {
     }
     let backend = args.backend.context("--backend required")?;
     let token = std::env::var("ARCHIVEBOX_PROXY_BACKEND_TOKEN")?;
+    let socket = args.backend_socket.context("--backend-socket required")?;
+    // Reuse controller-approved metadata briefly without serializing every HIT
+    // through Python/SQLite. Bodies still open and stream from disk each time.
+    let data = args.data.context("--data required")?;
+    let cache = Arc::new(cache::Cache::new(&data));
     let client = reqwest::Client::builder()
-        .unix_socket(args.backend_socket.context("--backend-socket required")?)
+        .unix_socket(socket)
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         // A streamed download may legitimately last longer than two minutes.
@@ -100,7 +110,7 @@ async fn main() -> Result<()> {
         upstream_tls: UpstreamTlsConfig::default(),
         intercept: Some(intercept.clone()),
         body_capture_limit: Some(args.body_limit),
-        body_capture_directory: args.data,
+        body_capture_directory: Some(data),
         replay_rx: None,
     });
     let mut jobs = JoinSet::new();
@@ -112,9 +122,28 @@ async fn main() -> Result<()> {
     });
     let mut handlers = JoinSet::new();
     let mut lookups = JoinSet::new();
+    let mut stats = tokio::time::interval(std::time::Duration::from_secs(1));
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => break,
+            _ = stats.tick(), if handlers.len() < 128 => {
+                let hits = cache.take_hits();
+                if hits > 0 {
+                    let client = client.clone();
+                    let url = format!("{backend}/event");
+                    let token = token.clone();
+                    // Counters tolerate a short delay. One small update replaces
+                    // a Python log record and synchronization for every warm HIT.
+                    handlers.spawn(async move {
+                        let result = client.post(url).bearer_auth(token)
+                            .json(&serde_json::json!({"hit": hits})).send().await;
+                        if let Err(error) = result.and_then(|response| response.error_for_status()) {
+                            tracing::warn!(%error, "Cache counter update failed");
+                        }
+                        Ok::<_, anyhow::Error>(())
+                    });
+                }
+            },
             ended = jobs.join_next() => { ended.context("proxy stopped")???; break; },
             completed = handlers.join_next(), if !handlers.is_empty() => { completed.unwrap()??; },
             completed = lookups.join_next(), if !lookups.is_empty() => { completed.unwrap()??; },
@@ -124,6 +153,7 @@ async fn main() -> Result<()> {
                 let url = backend.clone();
                 let token = token.clone();
                 let intercept = intercept.clone();
+                let cache = cache.clone();
                 // Cache-miss followers wait for RequestComplete to publish their
                 // leader. They must not occupy its bounded persistence workers.
                 // Reject excess lookups without blocking completion admission.
@@ -133,11 +163,11 @@ async fn main() -> Result<()> {
                             status: 503, body: bytes::Bytes::from_static(b"Proxy busy"),
                         });
                     } else {
-                        lookups.spawn(async move { dispatch(event, client, url, token, intercept, args.worker).await });
+                        lookups.spawn(async move { dispatch(event, client, url, token, intercept, args.worker, cache).await });
                     }
                 } else {
                     if handlers.len() >= 128 { handlers.join_next().await.unwrap()??; }
-                    handlers.spawn(async move { dispatch(event, client, url, token, intercept, args.worker).await });
+                    handlers.spawn(async move { dispatch(event, client, url, token, intercept, args.worker, cache).await });
                 }
             }
         }
@@ -171,6 +201,7 @@ async fn main() -> Result<()> {
             token.clone(),
             intercept.clone(),
             args.worker,
+            cache.clone(),
         ));
     }
     while let Some(done) = handlers.join_next().await {
@@ -186,6 +217,7 @@ async fn dispatch(
     token: String,
     intercept: Arc<InterceptConfig>,
     worker: bool,
+    cache: Arc<cache::Cache>,
 ) -> Result<()> {
     let lookup = matches!(&event, ProxyEvent::RequestIntercepted { .. });
     let request_id = match &event {
@@ -194,8 +226,16 @@ async fn dispatch(
         }
         _ => None,
     };
-    if let Err(error) =
-        dispatch_event(event, client, backend, token, intercept.clone(), worker).await
+    if let Err(error) = dispatch_event(
+        event,
+        client,
+        backend,
+        token,
+        intercept.clone(),
+        worker,
+        cache,
+    )
+    .await
     {
         // Controller transport failures belong to this request, not to the
         // listener. In particular, forwarding after a failed lookup would evade
@@ -227,9 +267,40 @@ async fn dispatch_event(
     token: String,
     intercept: Arc<InterceptConfig>,
     worker: bool,
+    cache: Arc<cache::Cache>,
 ) -> Result<()> {
     match event {
         ProxyEvent::RequestIntercepted { id, request } => {
+            if let Some(replay) = cache.get(&request).await {
+                let stream = tokio_util::io::ReaderStream::with_capacity(
+                    tokio::fs::File::from_std(replay.file),
+                    64 * 1024,
+                )
+                .map(|chunk| {
+                    chunk
+                        .map(BodyFrame::Data)
+                        .map_err(|error| ProtocolError::new(ErrorKind::Io, error.to_string()))
+                });
+                let body = ProxyBody::new(stream)
+                    .with_trailer_hint(false)
+                    .with_exact_length(replay.size);
+                tracing::debug!(
+                    "HIT {} {} {} {}",
+                    if worker { "worker" } else { "visitor" },
+                    id,
+                    request.method(),
+                    request.uri()
+                );
+                let _ = intercept.resolve(
+                    id,
+                    InterceptDecision::RespondStream {
+                        status: replay.status,
+                        headers: replay.headers,
+                        body,
+                    },
+                );
+                return Ok(());
+            }
             let mut reply = client
                 .post(format!("{backend}/lookup"))
                 .bearer_auth(&token)
@@ -271,6 +342,7 @@ async fn dispatch_event(
                     if total != Some(metadata.len() as u64 + 1 + length) {
                         bail!("Replay body length does not match metadata");
                     }
+                    cache.remember(&request, &answer);
                     // Original status and duplicate/opaque header bytes travel
                     // in metadata, independent of local HTTP serialization.
                     // Chaining Bytes slices keeps body transfer zero-copy here.

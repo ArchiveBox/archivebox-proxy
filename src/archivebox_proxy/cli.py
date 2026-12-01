@@ -430,8 +430,26 @@ async def wait_listener(process, host, port):
 async def engine_logs(process, ready=False):
     """Use Proxelar's post-bind log for UDP without sending upstream probes."""
     while line := await process.stdout.readline():
-        message = line.decode(errors="replace").rstrip()
-        if message.startswith("Error:"):
+        message = line.decode(errors="replace").strip()
+        # The native logger omits its own timestamp/ANSI escapes because these
+        # records share Python's handlers. Preserve severity so transport errors
+        # remain visible without requiring --verbose.
+        level, _, detail = message.partition(" ")
+        if level in ("ERROR", "WARN", "INFO", "DEBUG", "TRACE"):
+            severity = {
+                "ERROR": logging.ERROR,
+                "WARN": logging.WARNING,
+                "INFO": logging.INFO,
+                "DEBUG": logging.DEBUG,
+                "TRACE": logging.DEBUG,
+            }[level]
+            detail = detail.lstrip()
+            if level == "DEBUG" and detail.startswith("HIT "):
+                # --verbose enables native per-request logs. Normal operation
+                # receives aggregate counters without formatting every HIT.
+                severity = logging.INFO
+            LOG.log(severity, "%s", detail)
+        elif message.startswith("Error:"):
             LOG.error("%s", message.removeprefix("Error:").strip())
         else:
             LOG.info("%s", message)
@@ -582,7 +600,10 @@ async def serve(args):
             await asyncio.to_thread(controller.archive.refresh)
         await runner.setup()
         backend_socket = str(Path(backend.name) / "controller.sock")
-        site = web.UnixSite(runner, backend_socket)
+        # Both native listeners admit up to 1024 lookups and 128 capture events.
+        # The default 128-entry Unix accept queue returns EAGAIN during ordinary
+        # connection bursts even with ample file descriptors and memory.
+        site = web.UnixSite(runner, backend_socket, backlog=4096)
         await site.start()
         controller.base = "http://localhost"
         # The worker always initializes the shared CA first, including when the
@@ -623,6 +644,15 @@ async def serve(args):
                 mode == "reverse" and not args.target.startswith("http3://")
             )
             engine_env = {**os.environ, "ARCHIVEBOX_PROXY_BACKEND_TOKEN": token}
+            # Verbose requests are logged individually; normal native HITs
+            # only send batched counters. Library debug logs stay off by default.
+            level = "debug" if args.verbose else "info"
+            engine_env["RUST_LOG"] = ",".join(
+                filter(
+                    None,
+                    [engine_env.get("RUST_LOG"), f"archivebox_proxy_engine={level}"],
+                )
+            )
             if not tcp:
                 engine_env["RUST_LOG"] = ",".join(
                     filter(None, [engine_env.get("RUST_LOG"), "proxyapi::proxy=info"])
