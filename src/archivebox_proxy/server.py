@@ -272,7 +272,18 @@ class Controller:
                     raise web.HTTPBadRequest(text="Missing response body")
                 # Bound memory while the engine streams its anonymous capture.
                 # Closing this file also cleans up cancelled or failed transfers.
-                payload = staging.enter_context(self.cache.stage())
+                # Creating/locking the file can wait on storage or publication.
+                # Keep that off the network loop, including during eviction.
+                opening = asyncio.create_task(
+                    asyncio.to_thread(staging.enter_context, self.cache.stage())
+                )
+                try:
+                    payload = await asyncio.shield(opening)
+                except asyncio.CancelledError:
+                    # A worker keeps running after cancellation. Let it register
+                    # cleanup before ExitStack closes, so its file cannot leak.
+                    await opening
+                    raise
                 size = 0
                 buffered = bytearray()
                 while chunk := await part.read_chunk(128 * 1024):

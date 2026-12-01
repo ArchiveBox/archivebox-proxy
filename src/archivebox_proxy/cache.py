@@ -418,46 +418,44 @@ class Cache:
         return True
 
     def prune(self):
-        with self.files_lock:
-            with self.lock:
-                self.db.executemany(
-                    "UPDATE responses SET used=? WHERE key=?",
-                    [(used, key) for key, used in self.used.items()],
-                )
-                self.used.clear()
-                self.db.commit()
-                rows = self.db.execute(
-                    "SELECT key,filename,size,status,headers FROM responses ORDER BY used DESC"
-                ).fetchall()
-            kept, used, remove = set(), 0, []
-            for key, name, size, status, fields in rows:
-                extra = 0 if name in kept else size
-                path = self.blobs / name
-                # The legacy table has no request method. Empty HEAD bodies may
-                # legitimately retain a representation's nonzero declared size;
-                # get() checks them against the actual request method on replay.
-                valid = complete_response(
-                    status, json.loads(fields), size, "HEAD" if size == 0 else "GET"
-                )
-                if (
-                    not valid
-                    or not path.is_file()
-                    or path.stat().st_size != size
-                    or used + extra > self.max_bytes
-                ):
-                    remove.append((key,))
-                else:
-                    kept.add(name)
-                    used += extra
-            with self.lock:
-                self.db.executemany("DELETE FROM responses WHERE key=?", remove)
-                self.db.commit()
-            # Publication cannot race this unlink phase; bulk writes are still
-            # free to continue into their separate staging files.
-            for path in self.blobs.iterdir():
+        with self.lock:
+            self.db.executemany(
+                "UPDATE responses SET used=? WHERE key=?",
+                [(used, key) for key, used in self.used.items()],
+            )
+            self.used.clear()
+            self.db.commit()
+            # put/get validate response headers. Eviction only needs disk sizes;
+            # loading every header again retained tens of MiB after each scan.
+            rows = self.db.execute(
+                "SELECT key,filename,size FROM responses ORDER BY used DESC"
+            ).fetchall()
+        kept, used, remove = set(), 0, []
+        # Eviction uses an approximate snapshot. A concurrent replacement may
+        # lose its entry and refetch; serializing the whole scan instead blocks
+        # cache reads and capture staging for seconds on a populated cache.
+        for key, name, size in rows:
+            extra = 0 if name in kept else size
+            try:
+                valid = (self.blobs / name).stat().st_size == size
+            except FileNotFoundError:
+                valid = False
+            if not valid or used + extra > self.max_bytes:
+                remove.append((key,))
+            else:
+                kept.add(name)
+                used += extra
+        with self.lock:
+            self.db.executemany("DELETE FROM responses WHERE key=?", remove)
+            self.db.commit()
+        for path in self.blobs.iterdir():
+            # Keep only each unlink serialized with opening/publication. Open
+            # replay descriptors remain valid after their pathname is removed.
+            with self.files_lock:
                 if path.name not in kept:
                     path.unlink(missing_ok=True)
-            for path in self.root.glob(".tmp-*"):
+        for path in self.root.glob(".tmp-*"):
+            with self.files_lock:
                 try:
                     with path.open("rb") as staged:
                         try:
