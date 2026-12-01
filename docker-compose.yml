@@ -100,8 +100,10 @@ services:
         condition: service_healthy
     # The web server can also schedule captures. The native CLI applies the
     # same proxy and certificate environment used by capture hooks, then execs it.
+    # ArchiveBox's entrypoint treats bare command names as ArchiveBox subcommands;
+    # an absolute path selects its normal external-command execution path.
     command:
-      - archivebox-proxy
+      - /usr/local/bin/archivebox-proxy
       - --worker-proxy=http://proxy:8082
       - --exec
       - '["archivebox", "server", "--init", "0.0.0.0:5797"]'
