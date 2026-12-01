@@ -1,0 +1,68 @@
+src/archivebox_proxy/engine/cache.rs
+  s_e992494a266dfb::t_c2f6cb97e19e75 56-57,61
+  s_e992494a266dfb::t_faf843df174a6a 10-13,52,60,64-67,157-159
+  s_e992494a266dfb::t_cb5e7ac9f373db 146-156
+  s_e992494a266dfb::t_d16baa19c3e346 2-9,15-32,34-51,53-55,58-59,62-63,68-84,91-99,107-120,123,125-126,131-139,141,160-174,177-181,183-184,186-189,199-202,207-210,217-240
+  s_e992494a266dfb::t_5970ec60456386 1,14,33,85-90,100-106,121-122,124,127-130,140,142-145,175-176,182,185,190-198,203-206,211-216
+README.md
+  s_e992494a266dfb::t_0a18a7cf3e46a5 102
+src/archivebox_proxy/cache.py
+  s_e992494a266dfb::t_16681554af711c 327-334,426
+  s_e992494a266dfb::t_0148642af46afa 11,14,321-326,335-338,340-351,399-403
+  s_e992494a266dfb::t_b051a70d298458 272,274,277-281,283,316,393
+  s_e992494a266dfb::t_f3332f0045ba8a 384
+  s_e992494a266dfb::t_507b973e4f954b 396
+  s_e992494a266dfb::t_e146547c455248 243-246,264,301-305,314-315,423-425,427-428
+tests/test_cache.py
+  s_e992494a266dfb::t_9419f5bc6fabc3 98-105,112-120,208-212
+  s_e992494a266dfb::t_73040d2406c8f0 75-97
+  s_e992494a266dfb::t_25cc073b429557 106-111
+tests/test_interrupted_transfers_live.py
+  s_e992494a266dfb::t_43194e16c76ec0 490-498,500-516,520-521
+  s_e992494a266dfb::t_328999e015b064 499,517-519
+src/archivebox_proxy/engine/Cargo.toml
+  s_e992494a266dfb::t_d16baa19c3e346 29
+tests/test_cache_live.py
+  s_e992494a266dfb::t_554d3f3e70d571 363-365,410-437
+  s_e992494a266dfb::t_8a7f6e7a584e21 261-263
+  s_e992494a266dfb::t_9fc47e4e1c3d5b 358-362,366-409
+src/archivebox_proxy/engine/patches/proxelar-tcp.patch
+  s_e992494a266dfb::t_8d2b4ff0c5abe9 1-11,23-30,32-39,41-60,70-71
+  s_e992494a266dfb::t_56c3dff095f19b 12-22,31,40,61-69,72-100
+src/archivebox_proxy/engine/main.rs
+  s_e992494a266dfb::t_b1030ec7654359 3-4,50,67,73,156,166,170,204,275,283,302-303
+  s_e992494a266dfb::t_221081235e5799 70-71,113,220,229-238,270,274,276-282,284-286,288-301,345
+  s_e992494a266dfb::t_a17dfef991ca88 49,51
+  s_e992494a266dfb::t_faf843df174a6a 125,129-146,287
+  s_e992494a266dfb::t_deef1d70660ef2 68-69
+src/archivebox_proxy/server.py
+  s_e992494a266dfb::t_932d85ce32b789 275,369
+  s_e992494a266dfb::t_faf843df174a6a 296-298
+  s_e992494a266dfb::t_b051a70d298458 125,130-131,168,212-214,234-236,397,418-423
+src/archivebox_proxy/cli.py
+  s_e992494a266dfb::t_a17dfef991ca88 433-444,451-452,603-605
+  s_e992494a266dfb::t_8a7f6e7a584e21 648-652
+  s_e992494a266dfb::t_b051a70d298458 445,450
+  s_e992494a266dfb::t_faf843df174a6a 446-449
+  s_e992494a266dfb::t_df1a50fa1eb361 606,647,653-655
+src/archivebox_proxy/engine/Cargo.lock
+  s_e992494a266dfb::t_96be837c644f1e 116,2119,2220-2230,2410
+src/archivebox_proxy/engine/patches/proxelar-writeback.patch
+  s_e992494a266dfb::t_721f119de4f289 1-307
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "aa4604d48c45629a20e817bfcd435d3191cbcf02",
+  "prompts": {},
+  "sessions": {
+    "s_e992494a266dfb": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a21b00-614e-76e3-8c96-eb0b6a9dc69d",
+        "model": "gpt-6-astra"
+      },
+      "human_author": "Nick Sweeting <git@sweeting.me>"
+    }
+  }
+}
