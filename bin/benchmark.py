@@ -104,7 +104,6 @@ def main():
             "status": data.get("http_code"),
             "seconds": data.get("time_total"),
             "bytes": target.stat().st_size if exists else 0,
-            "sha256": digest(target) if exists else hashlib.sha256(b"").hexdigest(),
             "cache": fields.get(
                 "x-ci-cache", fields.get("x-archivebox-proxy-cache", "")
             ),
@@ -122,6 +121,13 @@ def main():
             "cpu_seconds": after - before if before is not None else None,
             "requests": rows,
         }
+        # Verify every output after the timed network phase. Concurrent hashing
+        # otherwise competes with a local proxy and distorts its CPU/latency data.
+        for row in rows:
+            target = args.output / row["name"]
+            row["sha256"] = (
+                digest(target) if target.exists() else hashlib.sha256(b"").hexdigest()
+            )
         (args.output / "results.json").write_text(json.dumps(results, indent=2))
         print(
             name,

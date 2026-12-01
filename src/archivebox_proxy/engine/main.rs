@@ -187,58 +187,105 @@ async fn dispatch(
     intercept: Arc<InterceptConfig>,
     worker: bool,
 ) -> Result<()> {
+    let lookup = matches!(&event, ProxyEvent::RequestIntercepted { .. });
+    let request_id = match &event {
+        ProxyEvent::RequestIntercepted { id, .. } | ProxyEvent::RequestComplete { id, .. } => {
+            Some(*id)
+        }
+        _ => None,
+    };
+    if let Err(error) =
+        dispatch_event(event, client, backend, token, intercept.clone(), worker).await
+    {
+        // Controller transport failures belong to this request, not to the
+        // listener. In particular, forwarding after a failed lookup would evade
+        // offline policy. Keep the full cause chain in logs without exposing
+        // internal paths or credentials in the synthetic client response.
+        tracing::error!(
+            ?request_id,
+            error = %format!("{error:#}"),
+            "Controller {} failed",
+            if lookup { "lookup" } else { "event delivery" },
+        );
+        if lookup {
+            let _ = intercept.resolve(
+                request_id.expect("intercepted request has an id"),
+                InterceptDecision::Block {
+                    status: 503,
+                    body: bytes::Bytes::from_static(b"Controller unavailable"),
+                },
+            );
+        }
+    }
+    Ok(())
+}
+
+async fn dispatch_event(
+    event: ProxyEvent,
+    client: reqwest::Client,
+    backend: String,
+    token: String,
+    intercept: Arc<InterceptConfig>,
+    worker: bool,
+) -> Result<()> {
     match event {
         ProxyEvent::RequestIntercepted { id, request } => {
-            let answer: serde_json::Value = client
+            let mut reply = client
                 .post(format!("{backend}/lookup"))
                 .bearer_auth(&token)
                 .json(&serde_json::json!({"id": id, "request": request_json(&request)?, "worker": worker}))
                 .send()
                 .await?
-                .error_for_status()?
-                .json()
-                .await?;
-            let decision = if answer["health"].as_bool().unwrap_or(false) {
-                InterceptDecision::Respond {
-                    status: 200,
-                    headers: serde_json::from_value(serde_json::json!([
-                        {"name": "Content-Type", "value": "application/json"}
-                    ]))?,
-                    body: bytes::Bytes::from_static(b"{\"status\":\"ok\"}\n"),
-                }
-            } else if let Some(uri) = answer["replay"].as_str() {
-                // Return bytes directly through the intercepted transport. URI
-                // rewrites cannot redirect a reverse HTTP/3 connection away from
-                // its configured origin, and replayed redirects must stay intact.
+                .error_for_status()?;
+            let decision = if reply
+                .headers()
+                .get("x-archivebox-proxy-cache")
+                .and_then(|value| value.to_str().ok())
+                == Some("HIT")
+            {
+                // Metadata and file bytes share this authenticated response, so
+                // replay needs neither a second RPC nor a pathname vulnerable
+                // to eviction. Preserve the first body chunk's tail: the JSON
+                // line can end anywhere, including inside a combined read.
                 let response = async {
-                    let replay = if request.method() == "HEAD" {
-                        client.head(uri)
-                    } else {
-                        client.get(uri)
+                    let total = reply.content_length();
+                    let mut metadata = Vec::new();
+                    let remainder = loop {
+                        let chunk = reply.chunk().await?.context("Missing replay metadata")?;
+                        let newline = chunk.iter().position(|byte| *byte == b'\n');
+                        let count = newline.unwrap_or(chunk.len());
+                        // Origin HTTP headers already have a bounded parser
+                        // budget. Allow their base64 representation generously
+                        // while rejecting a missing delimiter without buffering
+                        // an arbitrarily large response body into metadata.
+                        if metadata.len() + count > 1024 * 1024 {
+                            bail!("Replay metadata exceeds 1 MiB");
+                        }
+                        metadata.extend_from_slice(&chunk[..count]);
+                        if let Some(newline) = newline {
+                            break chunk.slice(newline + 1..);
+                        }
+                    };
+                    let answer: serde_json::Value = serde_json::from_slice(&metadata)?;
+                    let length: u64 = serde_json::from_value(answer["size"].clone())?;
+                    if total != Some(metadata.len() as u64 + 1 + length) {
+                        bail!("Replay body length does not match metadata");
                     }
-                    .send()
-                    .await?;
-                    if replay
-                        .headers()
-                        .get("x-archivebox-proxy-cache")
-                        .and_then(|v| v.to_str().ok())
-                        != Some("HIT")
-                    {
-                        bail!("local replay response expired or failed");
-                    }
-                    // Metadata preserves original header bytes independently
-                    // of the local HTTP server's header serialization.
-                    let length = replay.content_length();
-                    let stream = replay.bytes_stream().map(|chunk| {
+                    // Original status and duplicate/opaque header bytes travel
+                    // in metadata, independent of local HTTP serialization.
+                    // Chaining Bytes slices keeps body transfer zero-copy here.
+                    let stream = futures_util::stream::iter(
+                        (!remainder.is_empty()).then_some(Ok(remainder)),
+                    )
+                    .chain(reply.bytes_stream())
+                    .map(|chunk| {
                         chunk
                             .map(BodyFrame::Data)
                             .map_err(|error| ProtocolError::new(ErrorKind::Io, error.to_string()))
                     });
-                    let body = ProxyBody::new(stream).with_trailer_hint(false);
-                    let body = match length {
-                        Some(length) => body.with_exact_length(length),
-                        None => body,
-                    };
+                    let body = ProxyBody::new(stream)
+                        .with_trailer_hint(false)
+                        .with_exact_length(length);
                     Ok::<_, anyhow::Error>(InterceptDecision::RespondStream {
                         status: serde_json::from_value(answer["status"].clone())?,
                         headers: serde_json::from_value(answer["headers"].clone())?,
@@ -249,9 +296,9 @@ async fn dispatch(
                 match response {
                     Ok(decision) => decision,
                     Err(error) => {
-                        // An expired ticket or interrupted local body affects
-                        // this request only. Never forward it behind an offline
-                        // policy, and keep unrelated browser traffic running.
+                        // Failed local replay affects this request only. Never
+                        // forward it behind an offline policy, and keep
+                        // unrelated browser traffic running.
                         tracing::warn!(request_id = id, %error, "Local replay failed");
                         InterceptDecision::Block {
                             status: 504,
@@ -259,22 +306,34 @@ async fn dispatch(
                         }
                     }
                 }
-            } else if answer["block"].as_bool().unwrap_or(false) {
-                InterceptDecision::Block {
-                    status: serde_json::from_value(answer["status"].clone()).unwrap_or(504),
-                    body: bytes::Bytes::copy_from_slice(
-                        answer["error"]
-                            .as_str()
-                            .unwrap_or("Archive replay miss")
-                            .as_bytes(),
-                    ),
-                }
             } else {
-                InterceptDecision::Forward
+                let answer: serde_json::Value = reply.json().await?;
+                if answer["health"].as_bool().unwrap_or(false) {
+                    InterceptDecision::Respond {
+                        status: 200,
+                        headers: serde_json::from_value(serde_json::json!([
+                            {"name": "Content-Type", "value": "application/json"}
+                        ]))?,
+                        body: bytes::Bytes::from_static(b"{\"status\":\"ok\"}\n"),
+                    }
+                } else if answer["block"].as_bool().unwrap_or(false) {
+                    InterceptDecision::Block {
+                        status: serde_json::from_value(answer["status"].clone()).unwrap_or(504),
+                        body: bytes::Bytes::copy_from_slice(
+                            answer["error"]
+                                .as_str()
+                                .unwrap_or("Archive replay miss")
+                                .as_bytes(),
+                        ),
+                    }
+                } else {
+                    InterceptDecision::Forward
+                }
             };
             // Browsers can cancel an HTTP/2 or QUIC stream during lookup. The
             // oneshot receiver then disappears and resolve returns false: only
-            // this response is discarded. Controller failures above stay fatal.
+            // this response is discarded. The dispatch boundary isolates failed
+            // controller requests without permitting them to reach an origin.
             let _ = intercept.resolve(id, decision);
         }
         other => {

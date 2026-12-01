@@ -569,7 +569,9 @@ async def serve(args):
     # autotuning multiple MiB per simultaneous cached download. A private short
     # pathname also works when --data exceeds the platform's sun_path limit.
     backend = tempfile.TemporaryDirectory(prefix="archivebox-proxy-", dir="/tmp")
-    runner = web.AppRunner(controller.app())
+    # Visitor HIT/MISS and capture logs already describe the real requests.
+    # Logging both internal RPCs duplicates them and competes for the GIL.
+    runner = web.AppRunner(controller.app(), access_log=None)
     processes, tasks, log_tasks = [], [], []
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()

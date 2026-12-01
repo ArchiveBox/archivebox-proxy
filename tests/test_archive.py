@@ -36,17 +36,21 @@ def make_archive(tmp_path, name):
 def test_wacz_original_response_is_replayed_without_modifying_archive(tmp_path):
     archive, root = make_archive(tmp_path, "archivewebpage")
     path = root / "archivewebpage/archivewebpage.wacz"
-    before = path.read_bytes()
+    with path.open("rb") as source:
+        before = hashlib.file_digest(source, "sha256").hexdigest()
     result = archive.lookup(request())
     assert result is not None
     status, headers, payload = result
     assert status == 200
-    assert hashlib.sha256(payload).hexdigest() == DIGEST
+    with payload:
+        assert hashlib.file_digest(payload, "sha256").hexdigest() == DIGEST
+        payload.seek(0)
+        assert b"<svg" in payload.read(4096)
     assert {k.lower(): v for k, v in headers}["content-type"].startswith(
         "image/svg+xml"
     )
-    assert b"<svg" in payload
-    assert path.read_bytes() == before
+    with path.open("rb") as source:
+        assert hashlib.file_digest(source, "sha256").hexdigest() == before
     count = archive.db.execute("SELECT count(*) FROM archive").fetchone()[0]
     assert count == 6
     archive.refresh()
@@ -57,9 +61,12 @@ def test_loose_response_digest_and_head(tmp_path):
     archive, root = make_archive(tmp_path, "responses")
     status, fields, payload = archive.lookup(request())
     assert status == 200
-    assert hashlib.sha256(payload).hexdigest() == DIGEST
+    with payload:
+        assert hashlib.file_digest(payload, "sha256").hexdigest() == DIGEST
     head = archive.lookup(request(method="HEAD"))
-    assert head == (status, fields, b"")
+    assert head[:2] == (status, fields)
+    with head[2] as stream:
+        assert stream.read(1) == b""
     index = next(
         json.loads(line)
         for line in (root / "responses/index.jsonl").read_text().splitlines()
@@ -118,7 +125,8 @@ def test_malformed_loose_url_does_not_abort_other_records(tmp_path):
         output.write(json.dumps({**entry, "url": [URL]}) + "\n")
         output.write(json.dumps(entry) + "\n")
     archive.refresh()
-    assert hashlib.sha256(archive.lookup(request())[2]).hexdigest() == DIGEST
+    with archive.lookup(request())[2] as payload:
+        assert hashlib.file_digest(payload, "sha256").hexdigest() == DIGEST
 
 
 @pytest.mark.parametrize("capture", ["wget", "archivewebpage-post"])
@@ -144,7 +152,9 @@ def test_real_post_pair_with_both_record_orders(tmp_path, capture, root_members)
         body=list(b"archivebox-proxy=recorded-public-post"),
     )
     hit = archive.lookup(req)
-    assert hit is not None and hit[0] == 200 and hit[2] == b""
+    assert hit is not None and hit[0] == 200
+    with hit[2] as payload:
+        assert payload.read(1) == b""
     assert archive.lookup({**req, "body": req["body"] + [32]}) is None
 
 
@@ -158,7 +168,12 @@ def test_archive_compression_must_be_accepted_by_request(tmp_path):
     )
     hit = archive.lookup(req)
     assert hit is not None and hit[0] == 200
-    assert b"Hacker News" in gzip.decompress(hit[2])
+    with hit[2] as payload, gzip.GzipFile(fileobj=payload) as decoded:
+        found, tail = False, b""
+        while chunk := decoded.read(64 * 1024):
+            found |= b"Hacker News" in tail + chunk
+            tail = chunk[-10:]
+        assert found
     for value in ("identity", "gzip;q=0", "br", ""):
         assert (
             archive.lookup(
@@ -166,3 +181,39 @@ def test_archive_compression_must_be_accepted_by_request(tmp_path):
             )
             is None
         )
+
+
+@pytest.mark.parametrize("capture", ["responses", "archivewebpage"])
+def test_archive_stream_owns_body_after_capture_is_removed(tmp_path, capture):
+    archive, root = make_archive(tmp_path, capture)
+    status, fields, payload = archive.lookup(request())
+    assert status == 200
+    assert dict(fields)["Content-Length"].isdecimal()
+    assert payload.tell() == 0 and payload.seekable()
+    # A response already selected for replay must survive capture cleanup. Loose
+    # files retain their open descriptor; WACZ owns its anonymous extracted file.
+    shutil.rmtree(root)
+    with payload:
+        assert hashlib.file_digest(payload, "sha256").hexdigest() == DIGEST
+        payload.seek(0)
+        assert b"<svg" in payload.read(4096)
+    assert payload.closed
+    assert archive.lookup(request()) is None
+
+
+def test_archive_encoding_misses_close_extracted_files(tmp_path):
+    import gc
+    import os
+
+    archive, _ = make_archive(tmp_path, "wget")
+    req = request(
+        url="https://news.ycombinator.com/",
+        headers=[{"name": "Accept-Encoding", "value": "identity"}],
+    )
+    # Earlier tests may leave cyclic SQLite objects awaiting collection.
+    # Close that unrelated garbage before measuring this lookup's descriptors.
+    gc.collect()
+    before = len(os.listdir("/dev/fd"))
+    for _ in range(20):
+        assert archive.lookup(req) is None
+    assert len(os.listdir("/dev/fd")) == before

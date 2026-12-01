@@ -362,3 +362,128 @@ def test_shutdown_releases_pending_cache_lookups(tmp_path):
             child.wait(timeout=2)
         if proxy.process.poll() is None:
             proxy.close()
+
+
+def test_controller_restart_fails_lookup_closed_without_stopping_engine(tmp_path):
+    import asyncio
+    import os
+    import signal
+    import tempfile
+
+    from aiohttp import web
+    from test_proxy_live import port
+
+    from archivebox_proxy.cli import default_engine
+    from archivebox_proxy.server import Controller
+
+    async def scenario(socket_path):
+        data = tmp_path / "controller-restart"
+        data.mkdir()
+        listener = port()
+        token = "controller-restart-test"
+        controller = None
+        runner = None
+        engine = None
+
+        async def start_controller():
+            nonlocal controller, runner
+            controller = Controller(data, token, record=False, replay=False)
+            controller.base = "http://localhost"
+            runner = web.AppRunner(controller.app(), access_log=None)
+            await runner.setup()
+            await web.UnixSite(runner, str(socket_path)).start()
+
+        async def stop_controller():
+            nonlocal runner, controller
+            await runner.cleanup()
+            runner = None
+            controller.cache.close()
+            controller.archive.db.close()
+            controller = None
+
+        async def fetch(url):
+            client = await asyncio.create_subprocess_exec(
+                "curl",
+                "--noproxy",
+                "",
+                "--silent",
+                "--show-error",
+                "--max-time",
+                "10",
+                "--proxy",
+                f"http://127.0.0.1:{listener}",
+                "--cacert",
+                str(data / "ca/proxelar-ca.pem"),
+                "--dump-header",
+                "-",
+                url,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            response, error = await client.communicate()
+            assert client.returncode == 0, error
+            return response
+
+        log_path = tmp_path / "controller-restart-engine.log"
+        with log_path.open("wb") as log:
+            try:
+                await start_controller()
+                # The CLI normally owns both process lifetimes. Run its actual
+                # native executable against the real Controller app separately
+                # so controller shutdown cannot also terminate the engine.
+                engine = await asyncio.create_subprocess_exec(
+                    default_engine(),
+                    "--backend",
+                    "http://localhost",
+                    "--backend-socket",
+                    str(socket_path),
+                    "--ca-dir",
+                    str(data / "ca"),
+                    "--data",
+                    str(data),
+                    "--bind",
+                    f"127.0.0.1:{listener}",
+                    env={
+                        **os.environ,
+                        "ARCHIVEBOX_PROXY_BACKEND_TOKEN": token,
+                        "RUST_LOG": "warn",
+                    },
+                    stdout=log,
+                    stderr=log,
+                )
+                deadline = time.monotonic() + 5
+                while True:
+                    assert engine.returncode is None, log_path.read_text()
+                    try:
+                        _, writer = await asyncio.open_connection("127.0.0.1", listener)
+                    except OSError:
+                        assert time.monotonic() < deadline, log_path.read_text()
+                        await asyncio.sleep(0.01)
+                    else:
+                        writer.close()
+                        await writer.wait_closed()
+                        break
+                health = "http://archivebox-proxy.localhost/health"
+                assert (await fetch(health)).endswith(b'{"status":"ok"}\n')
+                await stop_controller()
+                failed = await fetch(health)
+                assert failed.startswith(b"HTTP/1.1 503"), failed
+                assert failed.endswith(b"Controller unavailable"), failed
+                assert engine.returncode is None, log_path.read_text()
+                await start_controller()
+                assert (await fetch(health)).endswith(b'{"status":"ok"}\n')
+                response = await fetch("https://news.ycombinator.com/y18.svg")
+                assert b"<svg " in response and response.endswith(b"</svg>"), response
+                assert engine.returncode is None, log_path.read_text()
+                assert "Controller lookup failed" in log_path.read_text()
+            finally:
+                if engine is not None and engine.returncode is None:
+                    engine.send_signal(signal.SIGINT)
+                    await asyncio.wait_for(engine.wait(), 5)
+                if runner is not None:
+                    await stop_controller()
+
+    # macOS limits Unix-domain socket paths to 104 bytes; pytest directories
+    # can exceed this. Match the CLI's existing short private socket directory.
+    with tempfile.TemporaryDirectory(prefix="abx-rpc-", dir="/tmp") as temporary:
+        asyncio.run(scenario(Path(temporary) / "controller.sock"))

@@ -4,10 +4,14 @@ import gzip
 import hashlib
 import json
 import logging
+import os
+import shutil
 import sqlite3
+import tempfile
 import threading
 import zipfile
 import zlib
+from contextlib import ExitStack
 from functools import lru_cache
 from pathlib import Path, PurePosixPath
 from urllib.parse import urldefrag
@@ -62,6 +66,7 @@ def timestamp(value):
 class Archive:
     def __init__(self, root, database):
         self.root = Path(root).resolve() if root else None
+        self.directory = Path(database).resolve().parent
         self.lock = threading.RLock()
         self.db = sqlite3.connect(database, check_same_thread=False)
         self.db.execute("PRAGMA journal_mode=WAL")
@@ -208,7 +213,7 @@ class Archive:
             info = z.getinfo(member)
             if int(entry["offset"]) + int(entry["length"]) > info.file_size:
                 raise ValueError("WARC record range exceeds member")
-            with z.open(member) as f:
+            with z.open(member) as f, ExitStack() as owned:
                 f.seek(int(entry["offset"]))
                 records = ArchiveIterator(f, no_record_parse=True)
                 record = _http_record(next(records))
@@ -228,7 +233,7 @@ class Archive:
                 fields = list(record.http_headers.headers)
                 # Dechunk framing without decoding the representation: compressed
                 # bytes remain usable even when optional decoders are unavailable.
-                payload = _payload(record)
+                payload = owned.enter_context(_payload(record, self.directory))
                 record_id = record.rec_headers.get_header("WARC-Record-ID")
                 if request["method"] not in ("GET", "HEAD"):
                     # CDXJ requestBody is often normalized for replay indexing.
@@ -274,6 +279,7 @@ class Archive:
                             visited,
                         )
                         if resolved:
+                            resolved_payload = owned.enter_context(resolved[2])
                             encoding = record.http_headers.get_header(
                                 "Content-Encoding", ""
                             ).lower()
@@ -281,12 +287,15 @@ class Archive:
                                 k.lower(): v.lower() for k, v in resolved[1]
                             }.get("content-encoding", "")
                             if encoding != other_encoding:
+                                resolved_payload.close()
                                 continue
-                            payload = resolved[2]
+                            payload.close()
+                            payload = resolved_payload
                             break
                     else:
                         return None
-                if not complete_response(status, fields, len(payload)):
+                size = os.fstat(payload.fileno()).st_size
+                if not complete_response(status, fields, size):
                     return None
                 # Preserve encoded entity bytes and Content-Encoding. Only wire
                 # transfer framing was removed; the cache will frame the new response.
@@ -295,10 +304,12 @@ class Archive:
                     for k, v in fields
                     if k.lower() not in ("transfer-encoding", "content-length")
                 ]
-                fields.append(("Content-Length", str(len(payload))))
+                fields.append(("Content-Length", str(size)))
+                owned.pop_all()  # The replay caller now owns the returned file.
                 return status, fields, payload
 
     def lookup(self, request):
+        """Return status, headers, and an owned seekable file positioned at zero."""
         if not self.root:
             return None
         from .cache import body, headers
@@ -330,30 +341,53 @@ class Archive:
             request["uri"], "GET" if method == "HEAD" else method
         ):
             try:
-                entry = json.loads(metadata)
-                path = self.contained(Path(source))
-                if path.suffix == ".jsonl":
-                    payload = self.contained(path.parent / entry["path"]).read_bytes()
-                    digest = entry.get("responseSha256")
-                    if digest and hashlib.sha256(payload).hexdigest() != digest:
-                        raise ValueError("saved response digest mismatch")
-                    result = (
-                        200,
-                        [
-                            (
-                                "Content-Type",
-                                entry.get("mimeType") or "application/octet-stream",
-                            ),
-                            ("Content-Length", str(len(payload))),
-                        ],
-                        payload,
-                    )
-                else:
-                    result = self._warc(path, entry, request, set())
-                if result and _accepts_encoding(accept_encoding, result[1]):
-                    if method == "HEAD":
-                        return result[0], result[1], b""
-                    return result
+                with ExitStack() as owned:
+                    entry = json.loads(metadata)
+                    path = self.contained(Path(source))
+                    if path.suffix == ".jsonl":
+                        # An open descriptor survives unlink/replacement of the
+                        # capture. Hash in bounded chunks and rewind for replay.
+                        payload = owned.enter_context(
+                            self.contained(path.parent / entry["path"]).open("rb")
+                        )
+                        digest = entry.get("responseSha256")
+                        if (
+                            digest
+                            and hashlib.file_digest(payload, "sha256").hexdigest()
+                            != digest
+                        ):
+                            raise ValueError("saved response digest mismatch")
+                        payload.seek(0)
+                        result = (
+                            200,
+                            [
+                                (
+                                    "Content-Type",
+                                    entry.get("mimeType") or "application/octet-stream",
+                                ),
+                                (
+                                    "Content-Length",
+                                    str(os.fstat(payload.fileno()).st_size),
+                                ),
+                            ],
+                            payload,
+                        )
+                    else:
+                        result = self._warc(path, entry, request, set())
+                        if result:
+                            owned.enter_context(result[2])
+                    if result and _accepts_encoding(accept_encoding, result[1]):
+                        if method == "HEAD":
+                            result[2].close()
+                            result = (
+                                result[0],
+                                result[1],
+                                owned.enter_context(
+                                    tempfile.TemporaryFile(dir=self.directory)
+                                ),
+                            )
+                        owned.pop_all()  # Close misses/errors here; transfer only a hit.
+                        return result
             except (StopIteration, *READ_ERRORS) as exc:
                 LOG.warning("Cannot replay archive %s: %s", source, exc)
         return None
@@ -363,8 +397,15 @@ def _digest(value):
     return str(value).lower().replace("sha-256:", "sha256:").replace("sha-1:", "sha1:")
 
 
-def _payload(record):
-    return _payload_stream(record).read()
+def _payload(record, directory):
+    # Decompression and HTTP dechunking may expand a small WACZ record into a
+    # large entity. Keep that representation on the cache disk, never in RAM.
+    with ExitStack() as owned:
+        payload = owned.enter_context(tempfile.TemporaryFile(dir=directory))
+        shutil.copyfileobj(_payload_stream(record), payload, 128 * 1024)
+        payload.seek(0)
+        owned.pop_all()
+        return payload
 
 
 def _payload_stream(record):
