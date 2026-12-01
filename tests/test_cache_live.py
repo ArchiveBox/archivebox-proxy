@@ -15,8 +15,11 @@ def test_shared_cache_keeps_request_headers_and_coalesces_cold_posts(tmp_path):
         tmp_path / "shared", "--cache-key-headers", "*", "--no-record", "--no-replay"
     )
     # More than the native dispatch bound exposes followers blocking the
-    # RequestComplete event that must commit their leader's response.
-    url = "https://httpbingo.org/delay/2"
+    # RequestComplete event that must commit their leader's response. httpbingo
+    # reads POST bodies after delaying, when its read deadline can have expired:
+    # even direct TLS with the body delivered 10ms after headers returns 400. httpbin
+    # preserves the same two-second delay while accepting normal body timing.
+    url = "https://httpbin.org/delay/2"
     try:
 
         def fetch(_):
@@ -33,9 +36,11 @@ def test_shared_cache_keeps_request_headers_and_coalesces_cold_posts(tmp_path):
             == 159
         )
         assert len({payload for _, payload in responses}) == 1
-        # /delay postpones reading POST bodies and also fails on a second
-        # keep-alive request from Python's ordinary http.client. Use the normal
-        # echo endpoint for identity checks after the delayed concurrency check.
+        observed = json.loads(responses[0][1])
+        assert observed["form"] == {"body": "one"}
+        assert observed["headers"]["Cookie"] == "session=first"
+        assert observed["headers"]["Authorization"] == "Bearer first"
+        # Keep duplicate-field and identity checks on the normal echo endpoint.
         url = "https://httpbingo.org/post"
         fetch(None)
         proxy.wait_stored(url, method="POST")
