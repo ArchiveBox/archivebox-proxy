@@ -17,6 +17,50 @@ URL = "https://news.ycombinator.com/y18.svg"
 NAVIGATION = {"Sec-Fetch-Mode": "navigate", "Sec-Fetch-Dest": "document"}
 
 
+def test_cli_runs_one_native_process_without_python_controller(tmp_path):
+    proxy = Proxy(tmp_path / "native-process", "--no-record", "--no-replay")
+    try:
+        # Inspect the real CLI after both listeners are serving. uv may retain
+        # its launcher, but the installed Python entry point must have exec'd
+        # the native executable instead of remaining as a controller process.
+        _, health = proxy.fetch("https://archivebox-proxy.localhost/health")
+        assert json.loads(health) == {"status": "ok"}
+        rows = [
+            line.split(maxsplit=2)
+            for line in subprocess.check_output(
+                ["ps", "-axo", "pid=,ppid=,comm="], text=True
+            ).splitlines()
+        ]
+        processes = {int(pid): (int(parent), command) for pid, parent, command in rows}
+        descendants = {proxy.process.pid}
+        while True:
+            found = {
+                pid for pid, (parent, _) in processes.items() if parent in descendants
+            }
+            if found <= descendants:
+                break
+            descendants.update(found)
+        names = {}
+        for pid in descendants:
+            # Linux comm can truncate long names; /proc exposes the actual
+            # executable. macOS ps returns the executable's full command path.
+            executable = Path(f"/proc/{pid}/exe")
+            names[pid] = (
+                executable.resolve().name
+                if executable.exists()
+                else Path(processes[pid][1]).name
+            )
+        assert list(names.values()).count("archivebox-proxy-engine") == 1, names
+        assert set(names.values()) <= {"uv", "archivebox-proxy-engine"}, names
+        _, health = proxy.fetch(
+            "https://archivebox-proxy.localhost/health", worker=True
+        )
+        assert json.loads(health) == {"status": "ok"}
+        assert proxy.process.poll() is None
+    finally:
+        proxy.close()
+
+
 @pytest.mark.parametrize(
     "record,caching,replay", list(itertools.product((False, True), repeat=3))
 )

@@ -59,6 +59,7 @@ def main():
     parser.add_argument("--release", action="store_true")
     parser.add_argument("--locked", action="store_true")
     parser.add_argument("--clippy", action="store_true")
+    parser.add_argument("--test", action="store_true", help="Run native tests")
     parser.add_argument(
         "--fmt", action="store_true", help="Check native source formatting"
     )
@@ -106,7 +107,7 @@ def main():
         subprocess.run([cargo, "fmt", "--check"], cwd=ENGINE, env=env, check=True)
         return
     directory = source()
-    command = [cargo, "clippy" if args.clippy else "build"]
+    command = [cargo, "clippy" if args.clippy else "test" if args.test else "build"]
     for package in ("proxyapi", "proxyapi_models", "proxelar-proto"):
         command += [
             "--config",

@@ -1,0 +1,245 @@
+[
+  {
+    "capture": "archivewebpage/archivewebpage.wacz",
+    "request": {
+      "method": "GET",
+      "uri": "https://news.ycombinator.com/",
+      "version": "HTTP/1.1",
+      "headers": [
+        {
+          "name": "accept",
+          "value_base64": "dGV4dC9odG1sLGFwcGxpY2F0aW9uL3hodG1sK3htbCxhcHBsaWNhdGlvbi94bWw7cT0wLjksaW1hZ2UvanhsLGltYWdlL2F2aWYsaW1hZ2Uvd2VicCxpbWFnZS9hcG5nLCovKjtxPTAuOCxhcHBsaWNhdGlvbi9zaWduZWQtZXhjaGFuZ2U7dj1iMztxPTAuNw=="
+        },
+        {
+          "name": "accept-encoding",
+          "value_base64": "Z3ppcCwgZGVmbGF0ZSwgYnIsIHpzdGQ="
+        },
+        {
+          "name": "accept-language",
+          "value_base64": "ZW4tVVMsZW47cT0wLjk="
+        },
+        {
+          "name": "cache-control",
+          "value_base64": "bm8tY2FjaGU="
+        },
+        {
+          "name": "pragma",
+          "value_base64": "bm8tY2FjaGU="
+        },
+        {
+          "name": "priority",
+          "value_base64": "dT0wLCBp"
+        },
+        {
+          "name": "sec-ch-ua",
+          "value_base64": "Ik5vdDpBLUJyYW5kIjt2PSI4IiwgIkNocm9taXVtIjt2PSIxNTYi"
+        },
+        {
+          "name": "sec-ch-ua-mobile",
+          "value_base64": "PzA="
+        },
+        {
+          "name": "sec-ch-ua-platform",
+          "value_base64": "IkxpbnV4Ig=="
+        },
+        {
+          "name": "sec-fetch-dest",
+          "value_base64": "ZG9jdW1lbnQ="
+        },
+        {
+          "name": "sec-fetch-mode",
+          "value_base64": "bmF2aWdhdGU="
+        },
+        {
+          "name": "sec-fetch-site",
+          "value_base64": "bm9uZQ=="
+        },
+        {
+          "name": "sec-fetch-user",
+          "value_base64": "PzE="
+        },
+        {
+          "name": "upgrade-insecure-requests",
+          "value_base64": "MQ=="
+        },
+        {
+          "name": "user-agent",
+          "value_base64": "TW96aWxsYS81LjAgKFgxMTsgTGludXggeDg2XzY0KSBBcHBsZVdlYktpdC81MzcuMzYgKEtIVE1MLCBsaWtlIEdlY2tvKSBDaHJvbWUvMTU2LjAuMC4wIFNhZmFyaS81MzcuMzY="
+        }
+      ],
+      "body": [],
+      "time": 0,
+      "body_metadata": {
+        "truncated": false,
+        "total_seen": 0
+      }
+    },
+    "all": "5cb6279b1d566d6d78070ec40a2375c7fba5efa077b00b6ec78ebc2f3386e736",
+    "selected": "2a6223c0bafbdc75068d05d5df0d29e3d78560d3b08c480ac0e549e5b36dd947",
+    "none": "9a6ca4272b757b2bfe6f9e612ac580727506297c42188ac6768c77439f6764d1"
+  },
+  {
+    "capture": "archivewebpage-post/archivewebpage/archivewebpage.wacz",
+    "request": {
+      "method": "GET",
+      "uri": "https://httpbingo.org/",
+      "version": "HTTP/1.1",
+      "headers": [
+        {
+          "name": "accept",
+          "value_base64": "dGV4dC9odG1sLGFwcGxpY2F0aW9uL3hodG1sK3htbCxhcHBsaWNhdGlvbi94bWw7cT0wLjksaW1hZ2UvanhsLGltYWdlL2F2aWYsaW1hZ2Uvd2VicCxpbWFnZS9hcG5nLCovKjtxPTAuOCxhcHBsaWNhdGlvbi9zaWduZWQtZXhjaGFuZ2U7dj1iMztxPTAuNw=="
+        },
+        {
+          "name": "accept-encoding",
+          "value_base64": "Z3ppcCwgZGVmbGF0ZSwgYnIsIHpzdGQ="
+        },
+        {
+          "name": "accept-language",
+          "value_base64": "ZW4tVVMsZW47cT0wLjk="
+        },
+        {
+          "name": "cache-control",
+          "value_base64": "bm8tY2FjaGU="
+        },
+        {
+          "name": "pragma",
+          "value_base64": "bm8tY2FjaGU="
+        },
+        {
+          "name": "priority",
+          "value_base64": "dT0wLCBp"
+        },
+        {
+          "name": "sec-ch-ua",
+          "value_base64": "IkNocm9taXVtIjt2PSIxNTciLCAiTm90LUEuQnJhbmQiO3Y9Ijk5Ig=="
+        },
+        {
+          "name": "sec-ch-ua-mobile",
+          "value_base64": "PzA="
+        },
+        {
+          "name": "sec-ch-ua-platform",
+          "value_base64": "Im1hY09TIg=="
+        },
+        {
+          "name": "sec-fetch-dest",
+          "value_base64": "ZG9jdW1lbnQ="
+        },
+        {
+          "name": "sec-fetch-mode",
+          "value_base64": "bmF2aWdhdGU="
+        },
+        {
+          "name": "sec-fetch-site",
+          "value_base64": "bm9uZQ=="
+        },
+        {
+          "name": "sec-fetch-user",
+          "value_base64": "PzE="
+        },
+        {
+          "name": "upgrade-insecure-requests",
+          "value_base64": "MQ=="
+        },
+        {
+          "name": "user-agent",
+          "value_base64": "TW96aWxsYS81LjAgKE1hY2ludG9zaDsgSW50ZWwgTWFjIE9TIFggMTBfMTVfNykgQXBwbGVXZWJLaXQvNTM3LjM2IChLSFRNTCwgbGlrZSBHZWNrbykgQ2hyb21lLzE1Ny4wLjAuMCBTYWZhcmkvNTM3LjM2"
+        }
+      ],
+      "body": [],
+      "time": 0,
+      "body_metadata": {
+        "truncated": false,
+        "total_seen": 0
+      }
+    },
+    "all": "fca03fa0a62eff8bbe4ec4fb288e305aaaa16282601e16fa6fd4dec185cf80b8",
+    "selected": "6a0899865842713e3ae7200a108f157097f89ccc82ccd4b3a7486a98ce79cae3",
+    "none": "91bb9fa141f4bb27d630a08cbf1236aacca0db9b3b9ce79279c511f7a8d03fd1"
+  },
+  {
+    "capture": "wget/archivewebpage/wget.wacz",
+    "request": {
+      "method": "POST",
+      "uri": "https://httpbingo.org/status/200",
+      "version": "HTTP/1.1",
+      "headers": [
+        {
+          "name": "Host",
+          "value_base64": "aHR0cGJpbmdvLm9yZw=="
+        },
+        {
+          "name": "User-Agent",
+          "value_base64": "V2dldC8xLjI1LjA="
+        },
+        {
+          "name": "Accept",
+          "value_base64": "Ki8q"
+        },
+        {
+          "name": "Accept-Encoding",
+          "value_base64": "aWRlbnRpdHk="
+        },
+        {
+          "name": "Connection",
+          "value_base64": "S2VlcC1BbGl2ZQ=="
+        },
+        {
+          "name": "Content-Type",
+          "value_base64": "YXBwbGljYXRpb24veC13d3ctZm9ybS11cmxlbmNvZGVk"
+        },
+        {
+          "name": "Content-Length",
+          "value_base64": "Mzc="
+        }
+      ],
+      "body": [
+        97,
+        114,
+        99,
+        104,
+        105,
+        118,
+        101,
+        98,
+        111,
+        120,
+        45,
+        112,
+        114,
+        111,
+        120,
+        121,
+        61,
+        114,
+        101,
+        99,
+        111,
+        114,
+        100,
+        101,
+        100,
+        45,
+        112,
+        117,
+        98,
+        108,
+        105,
+        99,
+        45,
+        112,
+        111,
+        115,
+        116
+      ],
+      "time": 0,
+      "body_metadata": {
+        "truncated": false,
+        "total_seen": 37
+      }
+    },
+    "all": "878bdc9d2bf3188ae86f87a41e0fc0f89bf2f0ebfcb38982e1652cc2fc647920",
+    "selected": "c305eb11909c43434f370590d1128a19ab68ae53c7018869eba91e590ccd645a",
+    "none": "c2ebd28b66dd29aecdeb972a210f0bac98f8ea630454fffcd0f531db136c1e94"
+  }
+]

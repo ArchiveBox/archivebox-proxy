@@ -14,24 +14,16 @@ x-archivebox: &archivebox
       COPY src ./src
       COPY bin ./bin
       COPY pyproject.toml uv.lock LICENSE README.md ./
-      # Reuse compiled dependencies across Python edits, and install the exact
-      # runtime dependency versions tested by the repository lockfile.
       # COPY preserves timestamps, which can predate a cached binary built from
       # different source. Refresh this crate before trusting Cargo's target cache.
       RUN --mount=type=cache,target=/build/target --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,target=/root/.cache \
           touch src/archivebox_proxy/engine/main.rs && \
           uv run --no-project --python 3.13 python bin/build_engine.py --locked --release && \
-          uv run --no-project --python 3.13 python bin/build_wheel.py --engine /build/target/release/archivebox-proxy-engine --out-dir /wheels && \
-          uv export --locked --no-dev --no-emit-project --output-file /wheels/constraints.txt
+          cp target/release/archivebox-proxy-engine /usr/local/bin/archivebox-proxy
       FROM $${ARCHIVEBOX_IMAGE}
       USER root
-      WORKDIR /opt/archivebox-proxy
-      RUN --mount=type=bind,from=build,source=/wheels,target=/wheels \
-          env -u VIRTUAL_ENV UV_CACHE_DIR=/tmp/proxy-uv-cache uv venv --python /venv/bin/python3 /opt/archivebox-proxy/venv && \
-          UV_CACHE_DIR=/tmp/proxy-uv-cache uv pip install --python /opt/archivebox-proxy/venv/bin/python --no-cache --constraints /wheels/constraints.txt /wheels/*.whl && \
-          rm -rf /tmp/proxy-uv-cache && \
-          ln -s /opt/archivebox-proxy/venv/bin/archivebox-proxy /usr/local/bin/archivebox-proxy && \
-          install -d -m 1777 /cache
+      COPY --from=build /usr/local/bin/archivebox-proxy /usr/local/bin/archivebox-proxy
+      RUN install -d -m 1777 /cache
       COPY LICENSE src/archivebox_proxy/engine/patches/Proxelar.LICENSE-MIT /usr/share/licenses/archivebox-proxy/
       # The official entrypoint matches the collection's owner. A sticky volume
       # parent lets that user create its private cache without forcing UID 911.
@@ -94,7 +86,7 @@ services:
     healthcheck:
       # The server starts only after initialization, CA creation and the actual
       # HTTP capture listener is ready; an old certificate alone does not prove readiness.
-      test: ["CMD", "/opt/archivebox-proxy/venv/bin/python", "-c", "import socket; from pathlib import Path; assert Path('/cache/proxy/trust.pem').is_file(); socket.create_connection(('127.0.0.1', 8082), 2).close()"]
+      test: ["CMD", "curl", "--fail", "--silent", "--noproxy", "", "--proxy", "http://127.0.0.1:8082", "--cacert", "/cache/proxy/trust.pem", "https://archivebox-proxy.localhost/health"]
       interval: 10s
       timeout: 5s
       start_period: 60s
@@ -106,21 +98,13 @@ services:
     depends_on:
       proxy:
         condition: service_healthy
-    # The web server can also schedule captures. Reuse the same environment
-    # builder as proxy hooks so every worker receives identical CA/proxy trust.
+    # The web server can also schedule captures. The native CLI applies the
+    # same proxy and certificate environment used by capture hooks, then execs it.
     command:
-      - /opt/archivebox-proxy/venv/bin/python
-      - -c
-      - |
-        import asyncio, os
-        from pathlib import Path
-        from archivebox_proxy.cli import hook_environment, chrome_environment
-        directory = Path(os.environ['PROXY_DATA'])
-        ca = directory / 'ca'
-        proxy = 'http://proxy:8082'
-        env = hook_environment(directory, ca, proxy)
-        asyncio.run(chrome_environment(env, ca, proxy))
-        os.execvpe('archivebox', ['archivebox', 'server', '--init', '0.0.0.0:5797'], env)
+      - archivebox-proxy
+      - --worker-proxy=http://proxy:8082
+      - --exec
+      - '["archivebox", "server", "--init", "0.0.0.0:5797"]'
     ports:
       - "127.0.0.1:${ARCHIVEBOX_PORT:-8000}:5797"
 

@@ -1,0 +1,1720 @@
+diff --git a/proxelar-proto/src/http1/validation.rs b/proxelar-proto/src/http1/validation.rs
+index 3f57db5..be11982 100644
+--- a/proxelar-proto/src/http1/validation.rs
++++ b/proxelar-proto/src/http1/validation.rs
+@@ -76,30 +76,32 @@ pub(crate) fn validate_request(
+     raw_head: &[u8],
+     method: &Method,
+     raw_target: &str,
+     uri: &Uri,
+     version: Version,
+     headers: &HeaderBlock,
+ ) -> Result<HeaderSemantics, Http1Error> {
+     validate_wire_lines(raw_head)?;
+     validate_request_target(method, raw_target, uri)?;
+     validate_host(version, headers)?;
++    validate_connection(headers, false)?;
+     validate_framing(version, headers)
+ }
+ 
+ pub(crate) fn validate_response(
+     raw_head: &[u8],
+     status: StatusCode,
+     version: Version,
+     headers: &HeaderBlock,
+ ) -> Result<HeaderSemantics, Http1Error> {
+     validate_wire_lines(raw_head)?;
++    validate_connection(headers, true)?;
+     let semantics = validate_framing(version, headers)?;
+     if (status.is_informational() || status == StatusCode::NO_CONTENT)
+         && (semantics.content_length.is_some() || semantics.transfer_encoded)
+     {
+         return Err(Http1Error::new(
+             Http1ErrorKind::AmbiguousFraming,
+             "informational and 204 responses cannot carry framing fields",
+         ));
+     }
+     Ok(semantics)
+@@ -217,46 +219,53 @@ fn validate_host(version: Version, headers: &HeaderBlock) -> Result<(), Http1Err
+             "HTTP/1.1 Host field is not a valid authority",
+         ));
+     }
+     Ok(())
+ }
+ 
+ fn validate_framing(
+     version: Version,
+     headers: &HeaderBlock,
+ ) -> Result<HeaderSemantics, Http1Error> {
+-    validate_connection(headers)?;
+     let content_length = parse_content_length(headers)?;
+     let (transfer_encoded, chunked) = parse_transfer_encoding(version, headers)?;
+     if content_length.is_some() && transfer_encoded {
+         return Err(Http1Error::new(
+             Http1ErrorKind::AmbiguousFraming,
+             "Content-Length and Transfer-Encoding cannot appear together",
+         ));
+     }
+     Ok(HeaderSemantics {
+         content_length,
+         transfer_encoded,
+         chunked,
+     })
+ }
+ 
+-fn validate_connection(headers: &HeaderBlock) -> Result<(), Http1Error> {
++fn validate_connection(headers: &HeaderBlock, response: bool) -> Result<(), Http1Error> {
+     for value in headers.get_all("connection") {
+         for token in value.split(|byte| *byte == b',') {
+             let token = trim_ows(token);
+             if token.is_empty() || !token.iter().copied().all(is_token_byte) {
+                 return Err(Http1Error::new(
+                     Http1ErrorKind::InvalidConnection,
+                     "Connection contains an invalid field-name token",
+                 ));
+             }
++            // RFC 9110 section 7.6.1 treats Transfer-Encoding as hop-by-hop.
++            // Origins such as NPR explicitly nominate it in responses. Keep
++            // the header until validate_framing chooses the chunk decoder;
++            // serializers then generate framing for the downstream protocol.
++            // Client routing/framing nominations remain strictly rejected.
++            if response && token.eq_ignore_ascii_case(b"transfer-encoding") {
++                continue;
++            }
+             if [
+                 b"content-length".as_slice(),
+                 b"transfer-encoding".as_slice(),
+                 b"host".as_slice(),
+                 b"connection".as_slice(),
+                 b"trailer".as_slice(),
+             ]
+             .iter()
+             .any(|critical| token.eq_ignore_ascii_case(critical))
+             {
+diff --git a/proxyapi/Cargo.toml b/proxyapi/Cargo.toml
+index 2b7abb0..2b8fed6 100644
+--- a/proxyapi/Cargo.toml
++++ b/proxyapi/Cargo.toml
+@@ -24,20 +24,21 @@ vendored-lua = ["mlua?/vendored"]
+ mlua = { version = "0.12", features = ["lua54", "send"], optional = true }
+ semver = { version = "1", features = ["serde"], optional = true }
+ sha2 = { version = "0.11", optional = true }
+ # Body (de)compression for the Lua scripting hooks (gzip/deflate + brotli).
+ flate2 = "1.1"
+ brotli = "9"
+ zstd = "0.14"
+ encoding_rs = "0.8"
+ http = "1.4"
+ bytes = "1.9"
++tempfile = "3"
+ tokio-rustls = "0.26"
+ rustls = { version = "0.23.46", default-features = false, features = ["ring", "logging", "std", "tls12"] }
+ rustls-pki-types = "1.14"
+ webpki-roots = "1.0"
+ rcgen = { version = "0.14.9", default-features = false, features = ["pem", "ring", "x509-parser"] }
+ x509-parser = "0.18"
+ getrandom = "0.4"
+ time = "0.3"
+ moka = { version = "0.12", features = ["future"] }
+ tokio = { version = "1.52", features = ["rt", "net", "io-util", "macros", "sync", "time", "fs"] }
+@@ -54,20 +55,23 @@ rmp-serde = "1.3"
+ base64 = "0.23"
+ tokio-tungstenite = { version = "0.30", default-features = false }
+ futures-util = { version = "0.3", default-features = false, features = ["sink"] }
+ boringtun = { version = "0.7.1", default-features = false }
+ netstack-smoltcp = "0.2.4"
+ proxyapi_models = { version = "0.7.0", path = "../proxyapi_models" }
+ proxelar-proto = { version = "0.7.0", path = "../proxelar-proto" }
+ quiche = { version = "0.30.0", optional = true }
+ boring = { version = "5.2", optional = true }
+ 
++[target.'cfg(target_os = "linux")'.dependencies]
++socket2 = { version = "0.6", features = ["all"] }
++
+ [dev-dependencies]
+ tokio = { version = "1.52", features = ["full", "test-util"] }
+ hyper = { version = "1.10", features = ["http1", "http2", "server", "client"] }
+ hyper-util = { version = "0.1", features = ["tokio", "http1", "http2"] }
+ http-body-util = "0.1"
+ reqwest = { version = "0.13", features = ["rustls"] }
+ rustls = { version = "0.23.46", features = ["ring"] }
+ tempfile = "3"
+ stats_alloc = "0.1"
+ 
+diff --git a/proxyapi/src/body.rs b/proxyapi/src/body.rs
+index 8459af1..5984b73 100644
+--- a/proxyapi/src/body.rs
++++ b/proxyapi/src/body.rs
+@@ -1,138 +1,324 @@
+ use bytes::{Bytes, BytesMut};
+ use futures_util::Stream;
+ use proxelar_proto::{BodyFrame, BodyResult, CollectedBody};
+ use std::collections::VecDeque;
+ use std::pin::Pin;
+ use std::sync::{Arc, Mutex};
+ use std::task::{Context, Poll};
++use tokio::io::{AsyncWrite, BufWriter};
+ 
+ pub use proxelar_proto::ProxyBody;
+ 
+ #[derive(Clone, Debug)]
+ pub(crate) struct BodyCapture {
+     inner: Arc<Mutex<BodyCaptureState>>,
+     limit: Option<usize>,
+ }
+ 
+-#[derive(Clone, Debug, Eq, PartialEq)]
++#[derive(Clone, Debug)]
+ pub(crate) struct BodySnapshot {
+     pub bytes: Bytes,
++    pub file: Option<Arc<std::fs::File>>,
+     pub truncated: bool,
++    pub cancelled: bool,
+     pub total_seen: usize,
+ }
+ 
+ #[derive(Debug)]
+ struct BodyCaptureState {
+     bytes: BytesMut,
++    disk: bool,
++    file: Option<std::fs::File>,
++    writer: Option<BufWriter<tokio::fs::File>>,
++    flushed: bool,
++    frozen: Option<Arc<std::fs::File>>,
++    captured: usize,
+     truncated: bool,
++    cancelled: bool,
+     total_seen: usize,
+ }
+ 
+ impl BodyCapture {
+     pub(crate) fn new(limit: Option<usize>) -> Self {
+         Self {
+             inner: Arc::new(Mutex::new(BodyCaptureState {
+                 bytes: BytesMut::new(),
++                disk: false,
++                file: None,
++                writer: None,
++                flushed: true,
++                frozen: None,
++                captured: 0,
+                 truncated: false,
++                cancelled: false,
+                 total_seen: 0,
+             })),
+             limit,
+         }
+     }
+ 
++    pub(crate) fn on_disk(limit: Option<usize>, directory: &std::path::Path) -> Self {
++        let capture = Self::new(limit);
++        {
++            let mut state = capture
++                .inner
++                .lock()
++                .unwrap_or_else(|error| error.into_inner());
++            state.disk = true;
++            match tempfile::tempfile_in(directory).and_then(|file| {
++                let mut writer = tokio::fs::File::from_std(file.try_clone()?);
++                // Bound both buffering layers, even if an upstream provides a
++                // frame larger than the usual HTTP/2 DATA frame. File writes
++                // run on Tokio's blocking pool, never the network worker.
++                writer.set_max_buf_size(64 * 1024);
++                Ok((file, BufWriter::with_capacity(64 * 1024, writer)))
++            }) {
++                Ok((file, writer)) => {
++                    state.file = Some(file);
++                    state.writer = Some(writer);
++                }
++                Err(error) => {
++                    tracing::warn!(%error, "Unable to spool response capture");
++                    state.truncated = true;
++                }
++            }
++        }
++        capture
++    }
++
+     pub(crate) fn append(&self, chunk: &Bytes) {
+         let mut state = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+         state.total_seen = state.total_seen.saturating_add(chunk.len());
+ 
+-        if let Some(limit) = self.limit {
+-            let remaining = limit.saturating_sub(state.bytes.len());
+-            if remaining > 0 {
+-                let keep = remaining.min(chunk.len());
+-                state.bytes.extend_from_slice(&chunk[..keep]);
+-            }
+-            if chunk.len() > remaining {
++        // Request prefixes retain their existing bounded memory capture. Disk
++        // responses only record observed length here; poll_append provides
++        // backpressure before this frame is passed to the client.
++        if state.disk {
++            return;
++        }
++        let remaining = self
++            .limit
++            .unwrap_or(usize::MAX)
++            .saturating_sub(state.captured);
++        let keep = remaining.min(chunk.len());
++        state.bytes.extend_from_slice(&chunk[..keep]);
++        state.captured += keep;
++        if chunk.len() > remaining {
++            state.truncated = true;
++        }
++    }
++
++    fn poll_append(&self, cx: &mut Context<'_>, chunk: &Bytes, offset: &mut usize) -> Poll<()> {
++        let mut state = self.inner.lock().unwrap_or_else(|error| error.into_inner());
++        if !state.disk {
++            return Poll::Ready(());
++        }
++        while *offset < chunk.len() {
++            let remaining = self
++                .limit
++                .unwrap_or(usize::MAX)
++                .saturating_sub(state.captured);
++            let keep = remaining.min(chunk.len() - *offset);
++            if keep == 0 {
+                 state.truncated = true;
++                return Poll::Ready(());
++            }
++            let Some(writer) = state.writer.as_mut() else {
++                // A failed spool must not turn into an unbounded memory buffer.
++                return Poll::Ready(());
++            };
++            let written = match Pin::new(writer).poll_write(cx, &chunk[*offset..*offset + keep]) {
++                Poll::Pending => return Poll::Pending,
++                Poll::Ready(Ok(written)) if written != 0 => written,
++                Poll::Ready(result) => {
++                    tracing::warn!(?result, "Response capture write failed");
++                    state.truncated = true;
++                    state.writer = None;
++                    state.file = None;
++                    state.flushed = true;
++                    return Poll::Ready(());
++                }
++            };
++            state.flushed = false;
++            state.captured += written;
++            *offset += written;
++        }
++        Poll::Ready(())
++    }
++
++    fn poll_flush(&self, cx: &mut Context<'_>) -> Poll<()> {
++        let mut state = self.inner.lock().unwrap_or_else(|error| error.into_inner());
++        if state.flushed {
++            return Poll::Ready(());
++        }
++        if let Some(writer) = state.writer.as_mut() {
++            match Pin::new(writer).poll_flush(cx) {
++                Poll::Pending => return Poll::Pending,
++                Poll::Ready(Ok(())) => {}
++                Poll::Ready(Err(error)) => {
++                    tracing::warn!(%error, "Response capture flush failed");
++                    state.truncated = true;
++                    state.writer = None;
++                    state.file = None;
++                }
+             }
+-        } else {
+-            state.bytes.extend_from_slice(chunk);
+         }
++        state.flushed = true;
++        Poll::Ready(())
++    }
++
++    fn mark_truncated(&self) {
++        self.inner
++            .lock()
++            .unwrap_or_else(|error| error.into_inner())
++            .truncated = true;
+     }
+ 
+     pub(crate) fn snapshot(&self) -> BodySnapshot {
+-        let state = self.inner.lock().unwrap_or_else(|error| error.into_inner());
++        let mut state = self.inner.lock().unwrap_or_else(|error| error.into_inner());
++        if state.disk && state.frozen.is_none() {
++            // Transfer ownership to the completion event. The anonymous file is
++            // deleted by the kernel when its last owner closes, even on SIGKILL.
++            // Completion is emitted only after poll_flush finishes; the clone
++            // used by Tokio can now close without racing the event's reader.
++            debug_assert!(state.flushed);
++            state.writer = None;
++            state.frozen = state.file.take().map(Arc::new);
++        }
+         BodySnapshot {
+             bytes: Bytes::copy_from_slice(&state.bytes),
++            file: state.frozen.clone(),
+             truncated: state.truncated,
++            cancelled: state.cancelled,
+             total_seen: state.total_seen,
+         }
+     }
+ }
+ 
+ struct CaptureBody<F: FnOnce()> {
+     inner: ProxyBody,
+     capture: BodyCapture,
+     on_complete: Option<F>,
++    pending: Option<BodyResult>,
++    offset: usize,
++    ending: bool,
+ }
+ 
+ impl<F: FnOnce()> CaptureBody<F> {
+     fn complete(&mut self) {
+         if let Some(on_complete) = self.on_complete.take() {
+             on_complete();
+         }
+     }
+ }
+ 
+ impl<F> Stream for CaptureBody<F>
+ where
+     F: FnOnce() + Unpin,
+ {
+     type Item = BodyResult;
+ 
+     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+         let this = self.get_mut();
+-        match Pin::new(&mut this.inner).poll_next(cx) {
+-            Poll::Ready(Some(Ok(frame))) => {
+-                if let BodyFrame::Data(data) = &frame {
+-                    this.capture.append(data);
++        if this.pending.is_none() && !this.ending {
++            match Pin::new(&mut this.inner).poll_next(cx) {
++                Poll::Ready(Some(Ok(frame))) => {
++                    if let BodyFrame::Data(data) = &frame {
++                        this.capture.append(data);
++                    }
++                    this.pending = Some(Ok(frame));
++                    this.offset = 0;
+                 }
+-                Poll::Ready(Some(Ok(frame)))
+-            }
+-            Poll::Ready(Some(Err(error))) => {
+-                this.complete();
+-                Poll::Ready(Some(Err(error)))
+-            }
+-            Poll::Ready(None) => {
+-                this.complete();
+-                Poll::Ready(None)
++                Poll::Ready(Some(Err(error))) => {
++                    this.capture.mark_truncated();
++                    this.pending = Some(Err(error));
++                    this.ending = true;
++                }
++                Poll::Ready(None) => this.ending = true,
++                Poll::Pending => return Poll::Pending,
+             }
+-            Poll::Pending => Poll::Pending,
+         }
++        if let Some(Ok(BodyFrame::Data(data))) = &this.pending {
++            std::task::ready!(this.capture.poll_append(cx, data, &mut this.offset));
++        }
++        // A fixed-length serializer may drop the stream immediately after its
++        // last DATA frame, without polling EOF. Flush before returning that
++        // frame (or trailers) so a complete response never snapshots pending IO.
++        let observed = this
++            .capture
++            .inner
++            .lock()
++            .unwrap_or_else(|error| error.into_inner())
++            .total_seen as u64;
++        if this.ending
++            || this.inner.exact_length() == Some(observed)
++            || matches!(&this.pending, Some(Ok(BodyFrame::Trailers(_))))
++        {
++            std::task::ready!(this.capture.poll_flush(cx));
++        }
++        if this.ending {
++            this.complete();
++        }
++        Poll::Ready(this.pending.take())
+     }
+ }
+ 
+ impl<F: FnOnce()> Drop for CaptureBody<F> {
+     fn drop(&mut self) {
++        if self.on_complete.is_none() {
++            return;
++        }
++        {
++            let mut state = self
++                .capture
++                .inner
++                .lock()
++                .unwrap_or_else(|error| error.into_inner());
++            // A pending frame was read from the origin but not delivered. Its
++            // length cannot prove client completion, even if it was the last.
++            if self.pending.is_some()
++                || self.inner.may_have_trailers()
++                || self.inner.exact_length() != Some(state.total_seen as u64)
++            {
++                state.truncated = true;
++                // An origin error must not elect a replacement cache leader.
++                state.cancelled = !matches!(&self.pending, Some(Err(_)));
++            }
++            if !state.flushed {
++                // Cancelled captures cannot be published. Discard buffered
++                // bytes instead of spawning a flush task for every disconnect.
++                // An already-running Tokio file write owns its descriptor until
++                // it finishes; no completion event receives that partial file.
++                state.truncated = true;
++                state.writer = None;
++                state.file = None;
++                state.flushed = true;
++            }
++        }
+         self.complete();
+     }
+ }
+ 
+ pub(crate) fn capture<F>(body: ProxyBody, capture: BodyCapture, on_complete: F) -> ProxyBody
+ where
+     F: FnOnce() + Send + Unpin + 'static,
+ {
+     let exact_length = body.exact_length();
+     let may_have_trailers = body.may_have_trailers();
+     let body = ProxyBody::new(CaptureBody {
+         inner: body,
+         capture,
+         on_complete: Some(on_complete),
++        pending: None,
++        offset: 0,
++        ending: false,
+     })
+     .with_trailer_hint(may_have_trailers);
+     match exact_length {
+         Some(length) => body.with_exact_length(length),
+         None => body,
+     }
+ }
+ 
+ struct PrefixBody {
+     prefixes: VecDeque<BodyResult>,
+diff --git a/proxyapi/src/ca/mod.rs b/proxyapi/src/ca/mod.rs
+index 2a67af0..4a9ff42 100644
+--- a/proxyapi/src/ca/mod.rs
++++ b/proxyapi/src/ca/mod.rs
+@@ -183,21 +183,25 @@ impl Ssl {
+     pub(crate) fn gen_h3_certificate(
+         &self,
+         authority: &Authority,
+     ) -> Result<Arc<H3Certificate>, crate::error::Error> {
+         if let Some(certificate) = self.h3_cache.get(authority) {
+             return Ok(certificate);
+         }
+ 
+         let generated = self.gen_cert(authority)?;
+         let certificate = Arc::new(H3Certificate {
+-            certificate_pem: generated.certificate_pem,
++            // Include the root so clients using a CA SPKI pin can build the
++            // same chain over QUIC as over TCP without importing a system CA.
++            certificate_pem: Bytes::from([
++                generated.certificate_pem.as_ref(), self.ca_cert_pem.as_ref()
++            ].concat()),
+             private_key_pem: generated.private_key_pem,
+         });
+         self.h3_cache
+             .insert(authority.clone(), Arc::clone(&certificate));
+         Ok(certificate)
+     }
+ }
+ 
+ fn verify_certificate_key_pair(
+     certificate_pem: &[u8],
+@@ -341,21 +345,23 @@ impl CertificateAuthority for Ssl {
+         if let Some(server_cfg) = self.cache.get(authority).await {
+             tracing::debug!("Using cached server config for {authority}");
+             return Ok(server_cfg);
+         }
+         tracing::debug!("Generating server config for {authority}");
+ 
+         let generated = self.gen_cert(authority)?;
+         let private_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(generated.private_key_der));
+         let mut server_cfg = ServerConfig::builder()
+             .with_no_client_auth()
+-            .with_single_cert(vec![generated.certificate], private_key)?;
++            // A trusted CA SPKI pin requires that CA to appear in the chain.
++            .with_single_cert(vec![generated.certificate,
++                CertificateDer::from_pem_slice(&self.ca_cert_pem).map_err(|error| crate::error::Error::Other(error.to_string()))?], private_key)?;
+ 
+         server_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+         let server_cfg = Arc::new(server_cfg);
+ 
+         self.cache
+             .insert(authority.clone(), Arc::clone(&server_cfg))
+             .await;
+         Ok(server_cfg)
+     }
+ }
+diff --git a/proxyapi/src/event.rs b/proxyapi/src/event.rs
+index 450549c..3da6990 100644
+--- a/proxyapi/src/event.rs
++++ b/proxyapi/src/event.rs
+@@ -12,20 +12,26 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+ #[derive(Debug, Clone, Serialize, Deserialize)]
+ pub enum ProxyEvent {
+     /// A full request/response round-trip was captured.
+     RequestComplete {
+         /// Monotonically increasing event identifier.
+         id: u64,
+         /// The captured request.
+         request: Box<ProxiedRequest>,
+         /// The captured response.
+         response: Box<ProxiedResponse>,
++        /// Anonymous response spool owned until the consumer finishes persisting.
++        #[serde(skip)]
++        body_file: Option<std::sync::Arc<std::fs::File>>,
++        /// The response sink was dropped before EOF, distinct from an origin error.
++        #[serde(default)]
++        cancelled: bool,
+     },
+     /// A request is held pending a UI decision (intercept mode).
+     ///
+     /// The proxy handler is paused until the UI calls
+     /// [`InterceptConfig::resolve`](crate::intercept::InterceptConfig::resolve).
+     /// The `id` matches the eventual [`RequestComplete`](Self::RequestComplete)
+     /// event for the same flow.
+     RequestIntercepted {
+         /// Same ID that will appear in the `RequestComplete` event for this flow.
+         id: u64,
+diff --git a/proxyapi/src/handler.rs b/proxyapi/src/handler.rs
+index 67362bf..4541116 100644
+--- a/proxyapi/src/handler.rs
++++ b/proxyapi/src/handler.rs
+@@ -330,39 +330,50 @@ fn try_send_event(tx: &mpsc::Sender<ProxyEvent>, event: ProxyEvent) {
+             tracing::debug!("Event channel closed");
+         }
+     }
+ }
+ 
+ fn send_request_complete(
+     tx: &mpsc::Sender<ProxyEvent>,
+     id: u64,
+     request: ProxiedRequest,
+     response: ProxiedResponse,
++    body_file: Option<std::sync::Arc<std::fs::File>>,
++    cancelled: bool,
+ ) {
+     try_send_event(
+         tx,
+         ProxyEvent::RequestComplete {
+             id,
+             request: Box::new(request),
+             response: Box::new(response),
++            body_file,
++            cancelled,
+         },
+     );
+ }
+ 
+ fn synthetic_response_parts(
+     status: http::StatusCode,
+     headers: http::HeaderMap,
+     body: Bytes,
+ ) -> (http::response::Parts, Bytes) {
+     let mut builder = Response::builder().status(status);
+     if let Some(response_headers) = builder.headers_mut() {
+         *response_headers = headers;
++        // Locally generated failures describe the proxy, not an upstream
++        // capture. Keep them out of persistent replay; valid ordered cache
++        // responses replace these headers with their original HIT metadata.
++        if status.is_server_error() {
++            response_headers.insert("x-archivebox-proxy-cache",
++                http::HeaderValue::from_static("ERROR"));
++        }
+     }
+ 
+     builder
+         .body(body)
+         .expect("synthetic response components should be valid")
+         .into_parts()
+ }
+ 
+ /// Build a protocol-level synthetic response without capture side effects.
+ ///
+@@ -508,25 +519,56 @@ fn failed_body_collection(
+ /// Lua `on_request` / `on_response` hooks are called for every request/response.
+ #[derive(Clone)]
+ pub struct CapturingHandler {
+     event_tx: mpsc::Sender<ProxyEvent>,
+     captured_request: Option<CapturedRequest>,
+     /// ID assigned at the start of `handle_request` so that related events
+     /// share the same ID and the UI can correlate them.
+     pending_id: Option<u64>,
+     intercept: Option<Arc<InterceptConfig>>,
+     body_capture_limit: Option<usize>,
++    body_capture_directory: Option<std::path::PathBuf>,
+     route_rules: Option<Arc<crate::rules::RouteRules>>,
+     #[cfg(feature = "scripting")]
+     script_engine: Option<Arc<crate::scripting::ScriptEngine>>,
+ }
+ 
++impl Drop for CapturingHandler {
++    fn drop(&mut self) {
++        let Some(id) = self.pending_id.take() else {
++            return;
++        };
++        if let Some(intercept) = &self.intercept {
++            // A reset before the controller replies must not retain its sender.
++            let _ = intercept.resolve(id, InterceptDecision::Block {
++                status: 503, body: Bytes::new(),
++            });
++        }
++        let Some(request) = self.take_captured_request() else {
++            return;
++        };
++        // HTTP/2 cancels the service future on RST_STREAM, including while
++        // awaiting upstream headers. Response-body capture does not exist yet
++        // then. Ownership moves out of this handler when response capture (or
++        // WebSocket handling) starts, so this is exactly the uncovered interval.
++        let response = ProxiedResponse::new_with_body_metadata(
++            http::StatusCode::BAD_GATEWAY,
++            request.version(),
++            HeaderBlock::new(),
++            Bytes::new(),
++            BodyMetadata { truncated: true, total_seen: 0 },
++            now_millis(),
++        );
++        send_request_complete(&self.event_tx, id, request, response, None, true);
++    }
++}
++
+ impl std::fmt::Debug for CapturingHandler {
+     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+         f.debug_struct("CapturingHandler")
+             .field("event_tx", &self.event_tx)
+             .field("captured_request", &self.captured_request.is_some())
+             .field("pending_id", &self.pending_id)
+             .field("body_capture_limit", &self.body_capture_limit)
+             .finish_non_exhaustive()
+     }
+ }
+@@ -534,31 +576,48 @@ impl std::fmt::Debug for CapturingHandler {
+ impl CapturingHandler {
+     /// Create a new handler that sends events to the given channel.
+     #[must_use]
+     pub fn new(event_tx: mpsc::Sender<ProxyEvent>) -> Self {
+         Self {
+             event_tx,
+             captured_request: None,
+             pending_id: None,
+             intercept: None,
+             body_capture_limit: DEFAULT_BODY_CAPTURE_LIMIT,
++            body_capture_directory: None,
+             route_rules: None,
+             #[cfg(feature = "scripting")]
+             script_engine: None,
+         }
+     }
+ 
+     /// Set the maximum body bytes buffered for capture and byte-editing paths.
+     ///
+     /// `None` means unlimited capture. `Some(limit)` streams bodies above the
+     /// limit through unchanged and captures only up to the configured limit.
+     #[must_use]
++    pub fn with_body_capture_directory(mut self, directory: Option<std::path::PathBuf>) -> Self {
++        self.body_capture_directory = directory;
++        self
++    }
++
++    fn request_body_limit(&self) -> Option<usize> {
++        // Interception needs only a small prefix to classify uploads. Large
++        // request bodies stream upstream and cannot share a prefix cache key;
++        // the response disk budget must never become an upload heap budget.
++        if self.body_capture_directory.is_some() {
++            Some(self.body_capture_limit.unwrap_or(usize::MAX).min(64 * 1024))
++        } else {
++            self.body_capture_limit
++        }
++    }
++
+     pub fn with_body_capture_limit(mut self, limit: Option<usize>) -> Self {
+         self.body_capture_limit = limit;
+         self
+     }
+ 
+     /// Attach an intercept controller for interactive request/response editing.
+     #[must_use]
+     pub fn with_intercept(mut self, cfg: Arc<InterceptConfig>) -> Self {
+         self.intercept = Some(cfg);
+         self
+@@ -647,40 +706,29 @@ impl CapturingHandler {
+             now_millis(),
+         )));
+ 
+         if let Some(ref cfg) = self.intercept {
+             if cfg.is_enabled() {
+                 let snapshot = self
+                     .captured_request
+                     .clone()
+                     .unwrap()
+                     .into_proxied_request();
+-                let rx = cfg.register(id);
+-                if self
+-                    .event_tx
+-                    .try_send(ProxyEvent::RequestIntercepted {
+-                        id,
+-                        request: Box::new(snapshot),
+-                    })
+-                    .is_err()
+                 {
+-                    cfg.resolve(id, InterceptDecision::Forward);
+-                    tracing::warn!("Event channel full, skipping intercept for replay id={id}");
+-                } else {
+-                    match tokio::time::timeout(std::time::Duration::from_secs(300), rx).await {
+-                        Ok(Ok(InterceptDecision::Forward)) => {}
+-                        Ok(Ok(InterceptDecision::Modified {
++                    match cfg.intercept(id, snapshot, &self.event_tx).await {
++                        Ok(InterceptDecision::Forward) => {}
++                        Ok(InterceptDecision::Modified {
+                             method: m,
+                             uri: u,
+                             headers: h,
+                             body: b,
+-                        })) => {
++                        }) => {
+                             if let Ok(m) = m.parse() {
+                                 method = m;
+                             }
+                             if let Ok(u) = u.parse() {
+                                 uri = u;
+                             }
+                             headers = h;
+                             if b != body_bytes {
+                                 reconcile_edited_ordered_body_headers(&mut headers, &b);
+                             }
+@@ -688,21 +736,55 @@ impl CapturingHandler {
+                             self.captured_request =
+                                 Some(CapturedRequest::buffered(ProxiedRequest::new(
+                                     method.clone(),
+                                     uri.clone(),
+                                     version,
+                                     headers.clone(),
+                                     body_bytes.clone(),
+                                     now_millis(),
+                                 )));
+                         }
+-                        Ok(Ok(InterceptDecision::Block { status, body })) => {
++                        Ok(InterceptDecision::Respond { status, headers, body }) => {
++                            let status_code = http::StatusCode::from_u16(status)
++                                .unwrap_or(http::StatusCode::BAD_GATEWAY);
++                            // The helper emits RequestComplete for the replay
++                            // consumer. Returning None prevents another origin
++                            // fetch; there is no client response sink in this path.
++                            if let Err(error) = self.synthetic_ordered_response(status_code, headers, body) {
++                                tracing::warn!("Invalid replay headers: {error}");
++                                self.emit_synthetic_completion(http::StatusCode::BAD_GATEWAY,
++                                    http::HeaderMap::new(), Bytes::new());
++                            }
++                            return None;
++                        }
++                        Ok(InterceptDecision::RespondStream { status, headers, body }) => {
++                            // Programmatic replay has no live response sink; its
++                            // consumer still receives the completed capture event.
++                            let status = http::StatusCode::from_u16(status)
++                                .unwrap_or(http::StatusCode::BAD_GATEWAY);
++                            let response = Response::builder().status(status).body(body)
++                                .expect("validated replay status");
++                            let (mut parts, body) = response.into_parts();
++                            if let Err(error) = preserve_headers(&mut parts.headers, &mut parts.extensions, headers) {
++                                tracing::warn!(%error, "Invalid replay headers");
++                                return None;
++                            }
++                            let mut stream = self.stream_response(parts, body).into_body();
++                            while let Some(frame) = stream.next().await {
++                                if let Err(error) = frame {
++                                    tracing::warn!(%error, "Replay body failed");
++                                    break;
++                                }
++                            }
++                            return None;
++                        }
++                        Ok(InterceptDecision::Block { status, body }) => {
+                             let status_code = http::StatusCode::from_u16(status)
+                                 .unwrap_or(http::StatusCode::BAD_GATEWAY);
+                             let (parts, _) = Response::<()>::builder()
+                                 .status(status_code)
+                                 .body(())
+                                 .unwrap()
+                                 .into_parts();
+                             self.emit_captured_response(parts, body);
+                             return None;
+                         }
+@@ -738,21 +820,20 @@ impl CapturingHandler {
+ 
+     pub(crate) fn synthetic_protocol_response(
+         &mut self,
+         status: http::StatusCode,
+         headers: http::HeaderMap,
+         body: Bytes,
+     ) -> ProxyResponse {
+         response_to_protocol(self.synthetic_response(status, headers, body))
+     }
+ 
+-    #[cfg(feature = "scripting")]
+     fn synthetic_ordered_response(
+         &mut self,
+         status: http::StatusCode,
+         headers: HeaderBlock,
+         body: Bytes,
+     ) -> Result<Response<ProxyBody>, crate::header::HeaderConversionError> {
+         let (mut parts, body) = synthetic_response_parts(status, http::HeaderMap::new(), body);
+         preserve_headers(&mut parts.headers, &mut parts.extensions, headers)?;
+         self.emit_response_snapshot(&parts, body.clone());
+         Ok(Response::from_parts(parts, body::full(body)))
+@@ -857,22 +938,37 @@ impl CapturingHandler {
+         &mut self,
+         parts: http::response::Parts,
+         body: ProxyBody,
+     ) -> Response<ProxyBody> {
+         let status = parts.status;
+         let version = parts.version;
+         let headers = ordered_headers(&parts.headers, &parts.extensions);
+         let request = self.take_captured_request_state();
+         let id = self.pending_id.take().unwrap_or_else(next_id);
+         let event_tx = self.event_tx_clone();
+-        let response_capture = BodyCapture::new(self.body_capture_limit);
++        let response_capture = match &self.body_capture_directory {
++            Some(directory) => BodyCapture::on_disk(self.body_capture_limit, directory),
++            None => BodyCapture::new(self.body_capture_limit),
++        };
+         let response_capture_for_body = response_capture.clone();
++        let method = match request.as_ref() {
++            Some(CapturedRequest::Buffered(request)) => request.method(),
++            Some(CapturedRequest::Streaming { method, .. }) => method,
++            None => &http::Method::GET,
++        };
++        // Serializers legitimately discard bodyless responses without polling.
++        // Give capture the same framing knowledge so these are not cancellations.
++        let body = if proxelar_proto::response_body_is_forbidden(method, status) {
++            body.with_exact_length(0).with_trailer_hint(false)
++        } else {
++            body
++        };
+ 
+         let body = body::capture(body, response_capture, move || {
+             let Some(request) = request else {
+                 return;
+             };
+ 
+             let response_snapshot = response_capture_for_body.snapshot();
+             log_truncated_capture("response", &response_snapshot);
+             let response = ProxiedResponse::new_with_body_metadata(
+                 status,
+@@ -881,26 +977,26 @@ impl CapturingHandler {
+                 response_snapshot.bytes,
+                 BodyMetadata {
+                     truncated: response_snapshot.truncated,
+                     total_seen: response_snapshot.total_seen,
+                 },
+                 now_millis(),
+             );
+ 
+             match request {
+                 CapturedRequest::Buffered(request) => {
+-                    send_request_complete(&event_tx, id, request, response);
++                    send_request_complete(&event_tx, id, request, response, response_snapshot.file, response_snapshot.cancelled);
+                 }
+                 request => {
+                     tokio::spawn(async move {
+                         let request = request.into_proxied_request_after_capture().await;
+-                        send_request_complete(&event_tx, id, request, response);
++                        send_request_complete(&event_tx, id, request, response, response_snapshot.file, response_snapshot.cancelled);
+                     });
+                 }
+             }
+         });
+ 
+         Response::from_parts(parts, body)
+     }
+ 
+     #[cfg(feature = "scripting")]
+     fn apply_response_hook_to_snapshot(
+@@ -1016,20 +1112,22 @@ impl CapturingHandler {
+ 
+         if let Some(request) = self.take_captured_request() {
+             // Use the ID assigned at the start of handle_request (intercept flow)
+             // so that RequestIntercepted and RequestComplete share the same ID.
+             // Fall back to next_id() for the normal (non-intercept) path.
+             let id = self.pending_id.take().unwrap_or_else(next_id);
+             let event = ProxyEvent::RequestComplete {
+                 id,
+                 request: Box::new(request),
+                 response: Box::new(proxied_response),
++                body_file: None,
++                cancelled: false,
+             };
+             self.send_event(event);
+         }
+     }
+ 
+     fn forward_request_from_body(
+         &mut self,
+         parts: http::request::Parts,
+         request_body: RequestBody,
+     ) -> Request<ProxyBody> {
+@@ -1039,29 +1137,29 @@ impl CapturingHandler {
+                     parts.method.clone(),
+                     parts.uri.clone(),
+                     parts.version,
+                     ordered_headers(&parts.headers, &parts.extensions),
+                     body.data.clone(),
+                     now_millis(),
+                 )));
+                 Request::from_parts(parts, body::collected(body))
+             }
+             RequestBody::Streaming { captured, body } => {
+-                let capture = BodyCapture::new(self.body_capture_limit);
++                let capture = BodyCapture::new(self.request_body_limit());
+                 let done = Arc::new(Notify::new());
+                 self.captured_request = Some(CapturedRequest::streaming(
+                     &parts,
+                     capture.clone(),
+                     Arc::clone(&done),
+                     now_millis(),
+                 ));
+-                debug_assert!(captured.len() <= self.body_capture_limit.unwrap_or(usize::MAX));
++                debug_assert!(captured.len() <= self.request_body_limit().unwrap_or(usize::MAX));
+                 Request::from_parts(
+                     parts,
+                     body::capture(body, capture, move || done.notify_one()),
+                 )
+             }
+         }
+     }
+ }
+ 
+ impl CapturingHandler {
+@@ -1078,21 +1176,21 @@ impl CapturingHandler {
+                 .await;
+             synchronize_preserved_headers(&parts.headers, &mut parts.extensions);
+             match outcome {
+                 Ok(crate::rules::RuleOutcome::Forward) => {}
+                 Ok(crate::rules::RuleOutcome::Respond {
+                     status,
+                     headers,
+                     body,
+                 }) => {
+                     let (captured, metadata) =
+-                        match collect_body(incoming, self.body_capture_limit, "request").await {
++                        match collect_body(incoming, self.request_body_limit(), "request").await {
+                             BodyCollection::Complete(body) => {
+                                 let metadata = BodyMetadata::complete(body.data.len());
+                                 (body.data, metadata)
+                             }
+                             BodyCollection::Exceeded { captured, .. } => {
+                                 let metadata = BodyMetadata {
+                                     truncated: true,
+                                     total_seen: captured.len(),
+                                 };
+                                 (captured, metadata)
+@@ -1119,46 +1217,58 @@ impl CapturingHandler {
+                     return CompatRequestOrResponse::Response(
+                         self.synthetic_response(status, headers, body),
+                     );
+                 }
+                 Err(error) => {
+                     tracing::warn!("Route rule error (passing through): {error}");
+                 }
+             }
+         }
+         if !self.should_buffer_request() {
+-            let capture = BodyCapture::new(self.body_capture_limit);
++            let capture = BodyCapture::new(self.request_body_limit());
+             let done = Arc::new(Notify::new());
+             self.captured_request = Some(CapturedRequest::streaming(
+                 &parts,
+                 capture.clone(),
+                 Arc::clone(&done),
+                 now_millis(),
+             ));
+             let req = Request::from_parts(
+                 parts,
+                 body::capture(incoming, capture, move || done.notify_one()),
+             );
+             return CompatRequestOrResponse::Request(req);
+         }
+ 
+-        let mut request_body = match collect_body(incoming, self.body_capture_limit, "request")
++        let mut request_body = match collect_body(incoming, self.request_body_limit(), "request")
+             .await
+         {
+             BodyCollection::Complete(body) => RequestBody::Buffered(body),
+             BodyCollection::Exceeded { captured, body } => {
+                 RequestBody::Streaming { captured, body }
+             }
+-            BodyCollection::Failed { captured, body } => {
+-                let request = self
+-                    .forward_request_from_body(parts, RequestBody::Streaming { captured, body });
+-                return CompatRequestOrResponse::Request(request);
++            BodyCollection::Failed { captured, .. } => {
++                // The client already broke its declared body. Forwarding that
++                // prefix leaves both sockets/tasks waiting for an origin that
++                // cannot receive the missing bytes, amplifying upload aborts.
++                let metadata = BodyMetadata { truncated: true, total_seen: captured.len() };
++                self.captured_request = Some(CapturedRequest::buffered(
++                    ProxiedRequest::new_with_body_metadata(
++                        parts.method, parts.uri, parts.version,
++                        ordered_headers(&parts.headers, &parts.extensions),
++                        captured, metadata, now_millis(),
++                    )
++                ));
++                return CompatRequestOrResponse::Response(self.synthetic_response(
++                    http::StatusCode::BAD_REQUEST, http::HeaderMap::new(),
++                    Bytes::from_static(b"Incomplete request body"),
++                ));
+             }
+         };
+ 
+         // Run Lua on_request hook (if scripting is enabled and a script is loaded).
+         // This runs synchronously with the complete body or the capped snapshot.
+         #[cfg(feature = "scripting")]
+         if let Some(ref engine) = self.script_engine {
+             let raw = request_body.hook_bytes().clone();
+             // Decompress for the script if the body uses a codec we support.
+             let decoded = crate::encoding::decode_for_hook(&parts.headers, &raw);
+@@ -1271,44 +1381,35 @@ impl CapturingHandler {
+             if cfg.is_enabled() {
+                 let snapshot = ProxiedRequest::new_with_body_metadata(
+                     parts.method.clone(),
+                     parts.uri.clone(),
+                     parts.version,
+                     ordered_headers(&parts.headers, &parts.extensions),
+                     request_body.hook_bytes().clone(),
+                     request_body.metadata(),
+                     now_millis(),
+                 );
+-                // Register before sending the event so the UI can always resolve.
+-                let rx = cfg.register(id);
+-                let event = ProxyEvent::RequestIntercepted {
+-                    id,
+-                    request: Box::new(snapshot.clone()),
+-                };
+-                // Non-blocking send: if the channel is full, skip interception
+-                // and fall through to normal forwarding so the request isn't lost.
+-                if self.event_tx.try_send(event).is_err() {
+-                    cfg.resolve(id, InterceptDecision::Forward);
+-                    tracing::warn!("Event channel full, skipping intercept for id={id}");
+-                } else {
+-                    self.captured_request = Some(CapturedRequest::buffered(snapshot));
+-
+-                    match tokio::time::timeout(std::time::Duration::from_secs(300), rx).await {
+-                        Ok(Ok(InterceptDecision::Forward)) => {
++                // Capture ownership must exist while a native decision awaits
++                // disk I/O: cancellation then emits the same completion as an
++                // interrupted upstream request.
++                self.captured_request = Some(CapturedRequest::buffered(snapshot.clone()));
++                {
++                    match cfg.intercept(id, snapshot, &self.event_tx).await {
++                        Ok(InterceptDecision::Forward) => {
+                             // Pass through unchanged — fall to the return below.
+                         }
+-                        Ok(Ok(InterceptDecision::Modified {
++                        Ok(InterceptDecision::Modified {
+                             method,
+                             uri,
+                             headers,
+                             body,
+-                        })) => {
++                        }) => {
+                             if let Ok(m) = method.parse() {
+                                 parts.method = m;
+                             }
+                             if let Ok(u) = uri.parse() {
+                                 parts.uri = u;
+                             }
+                             let hook_body = request_body.hook_bytes().clone();
+                             if let Err(error) =
+                                 preserve_headers(&mut parts.headers, &mut parts.extensions, headers)
+                             {
+@@ -1323,21 +1424,56 @@ impl CapturingHandler {
+                             }
+                             if body != hook_body {
+                                 reconcile_edited_body_headers(&mut parts.headers, &body);
+                                 synchronize_preserved_headers(
+                                     &parts.headers,
+                                     &mut parts.extensions,
+                                 );
+                             }
+                             request_body.apply_modified_body(&hook_body, body);
+                         }
+-                        Ok(Ok(InterceptDecision::Block { status, body })) => {
++                        Ok(InterceptDecision::Respond { status, headers, body }) => {
++                            let status_code = http::StatusCode::from_u16(status)
++                                .unwrap_or(http::StatusCode::BAD_GATEWAY);
++                            let response = self.synthetic_ordered_response(status_code, headers, body)
++                                .unwrap_or_else(|error| {
++                                    tracing::warn!("Invalid replay headers: {error}");
++                                    self.synthetic_response(
++                                        http::StatusCode::BAD_GATEWAY,
++                                        http::HeaderMap::new(),
++                                        Bytes::new(),
++                                    )
++                                });
++                            return CompatRequestOrResponse::Response(response);
++                        }
++                        Ok(InterceptDecision::RespondStream { status, headers, body }) => {
++                            // Successful streamed replay has no pending fill or
++                            // capture. Disarm cancellation before returning it.
++                            self.pending_id.take();
++                            self.captured_request.take();
++                            // A cache HIT is already persisted and logged. Return
++                            // the stream directly, without buffering or capturing
++                            // it a second time just to emit another completion.
++                            let response = (|| {
++                                let response = Response::builder().status(status).body(body)
++                                    .expect("validated replay status");
++                                let (mut parts, body) = response.into_parts();
++                                preserve_headers(&mut parts.headers, &mut parts.extensions, headers)?;
++                                Ok::<_, crate::header::HeaderConversionError>(Response::from_parts(parts, body))
++                            })().unwrap_or_else(|error| {
++                                tracing::warn!(%error, "Invalid replay headers");
++                                self.synthetic_response(http::StatusCode::BAD_GATEWAY,
++                                    http::HeaderMap::new(), Bytes::new())
++                            });
++                            return CompatRequestOrResponse::Response(response);
++                        }
++                        Ok(InterceptDecision::Block { status, body }) => {
+                             // Short-circuit: captured_request is already set above.
+                             let status_code = http::StatusCode::from_u16(status)
+                                 .unwrap_or(http::StatusCode::BAD_GATEWAY);
+                             return CompatRequestOrResponse::Response(self.synthetic_response(
+                                 status_code,
+                                 http::HeaderMap::new(),
+                                 body,
+                             ));
+                         }
+                         _ => {
+diff --git a/proxyapi/src/intercept.rs b/proxyapi/src/intercept.rs
+index 054f47c..945939b 100644
+--- a/proxyapi/src/intercept.rs
++++ b/proxyapi/src/intercept.rs
+@@ -1,57 +1,113 @@
+ use bytes::Bytes;
+-use proxyapi_models::HeaderBlock;
++use proxyapi_models::{HeaderBlock, ProxiedRequest};
++use std::future::Future;
++use std::pin::Pin;
+ use std::collections::HashMap;
+ use std::sync::atomic::{AtomicBool, Ordering};
+ use std::sync::{Arc, Mutex};
+-use tokio::sync::oneshot;
++use tokio::sync::{mpsc, oneshot};
++
++type InterceptHandler = dyn Fn(u64, ProxiedRequest) -> Pin<Box<dyn Future<Output = InterceptDecision> + Send>> + Send + Sync;
+ 
+ /// Map of pending intercepted requests awaiting a UI decision.
+ ///
+ /// `std::sync::Mutex` is intentional: the critical sections are
+ /// `insert`/`remove` only — no `.await` inside — so a sync mutex is
+ /// the correct idiomatic choice and avoids unnecessary async overhead.
+ type PendingMap = Mutex<HashMap<u64, oneshot::Sender<InterceptDecision>>>;
+ 
+ /// The UI's decision for a paused request.
+ pub enum InterceptDecision {
+     /// Forward the request as captured (or as modified by the UI).
+     Forward,
+     /// Forward the request with modifications applied by the UI.
+     Modified {
+         method: String,
+         uri: String,
+         headers: HeaderBlock,
+         body: Bytes,
+     },
++    /// Return a captured response without opening an upstream connection.
++    Respond { status: u16, headers: HeaderBlock, body: Bytes },
++    /// Stream a persisted response with transport backpressure.
++    RespondStream { status: u16, headers: HeaderBlock, body: crate::body::ProxyBody },
+     /// Drop the request and return a synthetic response to the client.
+     Block { status: u16, body: Bytes },
+ }
+ 
+ /// Shared state for the intercept feature.
+ ///
+ /// Clone-cheap via `Arc` — both the proxy handlers and the UI interface
+ /// hold a reference to the same instance.
+ pub struct InterceptConfig {
+     enabled: Arc<AtomicBool>,
+     pending: PendingMap,
++    handler: Option<Box<InterceptHandler>>,
+ }
+ 
+ impl InterceptConfig {
+     /// Create a new `InterceptConfig` (intercept disabled by default).
+     pub fn new() -> Arc<Self> {
+         Arc::new(Self {
+             enabled: Arc::new(AtomicBool::new(false)),
+             pending: Mutex::new(HashMap::new()),
++            handler: None,
++        })
++    }
++
++    /// Decide intercepted requests inside the proxy's request task.
++    ///
++    /// Embedded caches and policy engines can await their own I/O without a
++    /// UI event round trip. Dropping a cancelled request also drops this future,
++    /// so the embedding application does not need a second cancellation channel.
++    pub fn with_handler<F, Fut>(handler: F) -> Arc<Self>
++    where
++        F: Fn(u64, ProxiedRequest) -> Fut + Send + Sync + 'static,
++        Fut: Future<Output = InterceptDecision> + Send + 'static,
++    {
++        Arc::new(Self {
++            enabled: Arc::new(AtomicBool::new(true)),
++            pending: Mutex::new(HashMap::new()),
++            handler: Some(Box::new(move |id, request| Box::pin(handler(id, request)))),
+         })
+     }
+ 
++    pub(crate) async fn intercept(
++        &self,
++        id: u64,
++        request: ProxiedRequest,
++        events: &mpsc::Sender<crate::ProxyEvent>,
++    ) -> Result<InterceptDecision, ()> {
++        if let Some(handler) = &self.handler {
++            return Ok(handler(id, request).await);
++        }
++        // Interactive interception retains its event API. Keep its bounded
++        // admission and response waits separate from the native callback path.
++        let receiver = self.register(id);
++        if !matches!(tokio::time::timeout(std::time::Duration::from_secs(30),
++            events.send(crate::ProxyEvent::RequestIntercepted {
++                id, request: Box::new(request),
++            })).await, Ok(Ok(()))) {
++            let _ = self.resolve(id, InterceptDecision::Block { status: 503, body: Bytes::new() });
++            return Ok(InterceptDecision::Block { status: 503, body: Bytes::new() });
++        }
++        let result = match tokio::time::timeout(std::time::Duration::from_secs(300), receiver).await {
++            Ok(Ok(decision)) => Ok(decision),
++            _ => Err(()),
++        };
++        if result.is_err() {
++            let _ = self.resolve(id, InterceptDecision::Block { status: 504, body: Bytes::new() });
++        }
++        result
++    }
++
+     /// Returns `true` if intercept mode is currently enabled.
+     #[inline]
+     pub fn is_enabled(&self) -> bool {
+         self.enabled.load(Ordering::Relaxed)
+     }
+ 
+     /// Enable or disable intercept mode.
+     ///
+     /// When disabling, all currently pending requests are forwarded immediately
+     /// so clients do not hang.
+diff --git a/proxyapi/src/proxy/mod.rs b/proxyapi/src/proxy/mod.rs
+index 7a19074..705ae16 100644
+--- a/proxyapi/src/proxy/mod.rs
++++ b/proxyapi/src/proxy/mod.rs
+@@ -9,21 +9,21 @@ mod raw;
+ pub(crate) mod reverse;
+ mod socks;
+ mod tls;
+ mod udp;
+ mod wireguard;
+ 
+ use std::{error::Error as StdError, future::Future, net::SocketAddr, path::PathBuf, sync::Arc};
+ 
+ use http::Uri;
+ use proxyapi_models::ProxiedRequest;
+-use tokio::net::{TcpListener, TcpStream};
++use tokio::net::{TcpListener, TcpSocket, TcpStream};
+ #[cfg(unix)]
+ use tokio::net::{UnixListener, UnixStream};
+ use tokio::sync::mpsc;
+ 
+ use crate::ca::Ssl;
+ use crate::error::Error;
+ use crate::event::ProxyEvent;
+ use crate::handler::CapturingHandler;
+ use crate::intercept::InterceptConfig;
+ #[cfg(feature = "scripting")]
+@@ -123,20 +123,22 @@ pub struct ProxyConfig {
+     /// Directory for CA certificate and key files.
+     pub ca_dir: PathBuf,
+     /// Upstream HTTPS server trust policy.
+     pub upstream_tls: UpstreamTlsConfig,
+     /// Optional intercept controller for interactive request/response editing.
+     pub intercept: Option<Arc<InterceptConfig>>,
+     /// Maximum body bytes buffered for capture/editing before streaming passthrough.
+     ///
+     /// `None` means unlimited capture.
+     pub body_capture_limit: Option<usize>,
++    /// Spool response captures to this disk directory instead of heap buffers.
++    pub body_capture_directory: Option<std::path::PathBuf>,
+     /// Optional path to a Lua script for request/response hooks.
+     #[cfg(feature = "scripting")]
+     pub script_path: Option<PathBuf>,
+     /// Optional channel for receiving replay requests from the UI.
+     pub replay_rx: Option<mpsc::Receiver<ProxiedRequest>>,
+ }
+ 
+ /// Listener and capture topology used by the proxy.
+ #[derive(Debug, Clone)]
+ pub enum ProxyMode {
+@@ -183,20 +185,27 @@ impl From<UnixListener> for Listener {
+     fn from(listener: UnixListener) -> Self {
+         Self::Unix(listener)
+     }
+ }
+ 
+ impl Listener {
+     async fn accept(&self) -> std::io::Result<(ClientStream, ClientInfo)> {
+         match self {
+             Self::Tcp(listener) => {
+                 let (stream, address) = listener.accept().await?;
++                // HTTP heads and streamed bodies are separate writes. Do not
++                // delay a short body waiting for acknowledgment of its head.
++                stream.set_nodelay(true)?;
++                // Backpressure on unsent bytes avoids MiB-sized queues per slow
++                // client without shrinking the in-flight TCP window.
++                #[cfg(target_os = "linux")]
++                socket2::SockRef::from(&stream).set_tcp_notsent_lowat(512 * 1024)?;
+                 Ok((ClientStream::Tcp(stream), ClientInfo::Ip(address)))
+             }
+             #[cfg(unix)]
+             Self::Unix(listener) => {
+                 let (stream, _) = listener.accept().await?;
+                 let cred = stream.peer_cred()?;
+                 let client = UnixClient::new(cred.uid(), cred.gid(), cred.pid());
+                 Ok((ClientStream::Unix(stream), ClientInfo::Unix(client)))
+             }
+         }
+@@ -290,21 +299,22 @@ impl Proxy {
+         let outbound = outbound::OutboundConnector::new(self.upstream_proxy.as_ref());
+         let native_route = self
+             .upstream_proxy
+             .as_ref()
+             .map(|proxy| proxy.destination().to_string());
+         let native_pool = Arc::new(http1::new_pool(outbound.clone(), Arc::clone(&tls_config)));
+         let mut replay_rx = self.config.replay_rx;
+ 
+         if let ProxyMode::WireGuard { config } = &self.config.mode {
+             let mut handler = CapturingHandler::new(self.config.event_tx.clone())
+-                .with_body_capture_limit(self.config.body_capture_limit);
++                .with_body_capture_limit(self.config.body_capture_limit)
++                .with_body_capture_directory(self.config.body_capture_directory.clone());
+             if let Some(ref intercept) = self.config.intercept {
+                 handler = handler.with_intercept(Arc::clone(intercept));
+             }
+             if let Some(ref rules) = self.route_rules {
+                 handler = handler.with_route_rules(Arc::clone(rules));
+             }
+             #[cfg(feature = "scripting")]
+             if let Some(ref engine) = script_engine {
+                 handler = handler.with_script_engine(Arc::clone(engine));
+             }
+@@ -333,40 +343,41 @@ impl Proxy {
+             None => ReverseListenerPlan::tcp_only(),
+         };
+         #[cfg(feature = "http3")]
+         if listener_plan.http3 && self.upstream_proxy.is_some() {
+             return Err(Error::Other(
+                 "reverse HTTP/3 cannot use a TCP-only upstream proxy".to_owned(),
+             ));
+         }
+ 
+         let listener = if listener_plan.tcp {
+-            Some(TcpListener::bind(self.config.addr).await?)
++            Some(bind_tcp(self.config.addr)?)
+         } else {
+             None
+         };
+         let listen_addr = match listener.as_ref() {
+             Some(listener) => {
+                 let address = listener.local_addr()?;
+                 tracing::info!("Proxy listening on {address}");
+                 address
+             }
+             None => self.config.addr,
+         };
+ 
+         #[cfg(feature = "http3")]
+         let mut h3_server = if listener_plan.http3 {
+             let ProxyMode::Reverse { target } = &self.config.mode else {
+                 unreachable!("HTTP/3 listener is reverse-only")
+             };
+             let mut handler = CapturingHandler::new(self.config.event_tx.clone())
+-                .with_body_capture_limit(self.config.body_capture_limit);
++                .with_body_capture_limit(self.config.body_capture_limit)
++                .with_body_capture_directory(self.config.body_capture_directory.clone());
+             if let Some(ref intercept) = self.config.intercept {
+                 handler = handler.with_intercept(Arc::clone(intercept));
+             }
+             if let Some(ref rules) = self.route_rules {
+                 handler = handler.with_route_rules(Arc::clone(rules));
+             }
+             #[cfg(feature = "scripting")]
+             if let Some(ref engine) = script_engine {
+                 handler = handler.with_script_engine(Arc::clone(engine));
+             }
+@@ -397,21 +408,22 @@ impl Proxy {
+                 result = accept_tcp(listener.as_ref()) => {
+                     let (stream, remote_addr) = match result {
+                         Ok(conn) => conn,
+                         Err(e) => {
+                             tracing::warn!("Failed to accept connection: {e}");
+                             continue;
+                         }
+                     };
+                     let context = HttpContext::new(ClientInfo::Ip(remote_addr));
+                     let mut handler = CapturingHandler::new(self.config.event_tx.clone())
+-                        .with_body_capture_limit(self.config.body_capture_limit);
++                        .with_body_capture_limit(self.config.body_capture_limit)
++                .with_body_capture_directory(self.config.body_capture_directory.clone());
+                     if let Some(ref ic) = self.config.intercept {
+                         handler = handler.with_intercept(Arc::clone(ic));
+                     }
+                     if let Some(ref rules) = self.route_rules {
+                         handler = handler.with_route_rules(Arc::clone(rules));
+                     }
+                     #[cfg(feature = "scripting")]
+                     if let Some(ref engine) = script_engine {
+                         handler = handler.with_script_engine(Arc::clone(engine));
+                     }
+@@ -465,21 +477,22 @@ impl Proxy {
+                         ProxyMode::WireGuard { .. } => {
+                             unreachable!("WireGuard mode uses its UDP serve loop")
+                         }
+                     }
+                 }
+                 result = poll_h3_server(&mut h3_server) => {
+                     return result;
+                 }
+                 Some(req) = recv_replay(&mut replay_rx) => {
+                     let mut handler = CapturingHandler::new(self.config.event_tx.clone())
+-                        .with_body_capture_limit(self.config.body_capture_limit);
++                        .with_body_capture_limit(self.config.body_capture_limit)
++                .with_body_capture_directory(self.config.body_capture_directory.clone());
+                     if let Some(ref ic) = self.config.intercept {
+                         handler = handler.with_intercept(Arc::clone(ic));
+                     }
+                     if let Some(ref rules) = self.route_rules {
+                         handler = handler.with_route_rules(Arc::clone(rules));
+                     }
+                     #[cfg(feature = "scripting")]
+                     if let Some(ref engine) = script_engine {
+                         handler = handler.with_script_engine(Arc::clone(engine));
+                     }
+@@ -513,21 +526,21 @@ impl Proxy {
+     /// enabled) are also rejected. The supplied handler controls its own
+     /// capture and event emission.
+     ///
+     /// Binds [`ProxyConfig::addr`] and serves it like
+     /// [`Proxy::serve_with_handler`].
+     pub async fn start_with_handler<H: HttpHandler>(
+         self,
+         handler: H,
+         shutdown: impl Future<Output = ()>,
+     ) -> Result<(), Error> {
+-        let listener = TcpListener::bind(self.config.addr).await?;
++        let listener = bind_tcp(self.config.addr)?;
+         self.serve_with_handler(listener, handler, shutdown).await
+     }
+ 
+     /// Like [`Proxy::start_with_handler`], but serve clients from a
+     /// `listener` the caller has already bound. [`ProxyConfig::addr`] is
+     /// ignored.
+     ///
+     /// Binding first lets the caller pick an ephemeral port and read it
+     /// back, and handle bind errors before starting the proxy. Connections
+     /// made in between wait in the listener's backlog.
+@@ -718,23 +731,48 @@ fn reverse_listener_plan(scheme: &str) -> Result<ReverseListenerPlan, Error> {
+                     "reverse:http3 requires the proxyapi/http3 feature".to_owned(),
+                 ))
+             }
+         }
+         _ => Err(Error::Other(
+             "reverse target scheme must be http, https, or http3".to_owned(),
+         )),
+     }
+ }
+ 
++fn bind_tcp(address: SocketAddr) -> std::io::Result<TcpListener> {
++    let socket = if address.is_ipv4() {
++        TcpSocket::new_v4()?
++    } else {
++        TcpSocket::new_v6()?
++    };
++    socket.set_reuseaddr(true)?;
++    socket.bind(address)?;
++    // The default 128-entry accept queue overflowed during a measured burst of
++    // 512 TLS clients, although the same established connections worked. Leave
++    // room for connection bursts while Tokio accepts and schedules handshakes;
++    // the kernel still applies its own somaxconn limit.
++    socket.listen(4096)
++}
++
+ async fn accept_tcp(listener: Option<&TcpListener>) -> std::io::Result<(TcpStream, SocketAddr)> {
+     match listener {
+-        Some(listener) => listener.accept().await,
++        Some(listener) => {
++            let (stream, address) = listener.accept().await?;
++            // HTTP heads and streamed bodies are separate writes. Do not
++            // delay a short body waiting for acknowledgment of its head.
++            stream.set_nodelay(true)?;
++            // Bound unsent data, leaving TCP's in-flight window autotuned for
++            // long RTTs. Slow readers should backpressure disk streaming early.
++            #[cfg(target_os = "linux")]
++            socket2::SockRef::from(&stream).set_tcp_notsent_lowat(512 * 1024)?;
++            Ok((stream, address))
++        }
+         None => std::future::pending().await,
+     }
+ }
+ 
+ #[cfg(feature = "http3")]
+ type H3ServerFuture = std::pin::Pin<Box<dyn Future<Output = Result<(), Error>> + Send + 'static>>;
+ 
+ #[cfg(feature = "http3")]
+ async fn poll_h3_server(server: &mut Option<H3ServerFuture>) -> Result<(), Error> {
+     match server {
+@@ -784,20 +822,21 @@ mod tests {
+         let config = ProxyConfig {
+             addr: "127.0.0.1:0".parse().unwrap(),
+             mode: ProxyMode::Reverse {
+                 target: "http://example.test".parse().unwrap(),
+             },
+             event_tx,
+             ca_dir: PathBuf::from("."),
+             upstream_tls: UpstreamTlsConfig::Default,
+             intercept: None,
+             body_capture_limit: DEFAULT_BODY_CAPTURE_LIMIT,
++            body_capture_directory: None,
+             #[cfg(feature = "scripting")]
+             script_path: None,
+             replay_rx: None,
+         };
+ 
+         let proxy = Proxy::new(config);
+ 
+         assert_eq!(proxy.config.addr.port(), 0);
+         assert!(matches!(proxy.config.mode, ProxyMode::Reverse { .. }));
+     }
+diff --git a/proxyapi/src/proxy/outbound.rs b/proxyapi/src/proxy/outbound.rs
+index d5cd0d5..aaefef9 100644
+--- a/proxyapi/src/proxy/outbound.rs
++++ b/proxyapi/src/proxy/outbound.rs
+@@ -108,38 +108,42 @@ impl Service<Uri> for OutboundConnector {
+         let connector = self.clone();
+         Box::pin(async move {
+             let destination = with_default_port(destination);
+             let authority = destination
+                 .authority()
+                 .cloned()
+                 .ok_or_else(|| invalid_input("outbound destination has no authority"))?;
+             match connector {
+                 Self::Direct => {
+                     let stream = TcpStream::connect(authority.as_str()).await?;
++                    // Streamed requests may write their head and body apart.
++                    stream.set_nodelay(true)?;
+                     Ok(Rewind::new(stream))
+                 }
+                 Self::Http(proxy) => connect_http_proxy(proxy, authority).await,
+                 Self::Socks5(proxy) => connect_socks5_proxy(proxy, authority).await,
+             }
+         })
+     }
+ }
+ 
+ async fn connect_http_proxy(
+     proxy: UpstreamProxyConfig,
+     destination: Authority,
+ ) -> Result<Rewind<TcpStream>, BoxError> {
+     let proxy_authority = proxy
+         .destination
+         .authority()
+         .ok_or_else(|| invalid_input("HTTP proxy has no authority"))?;
+     let mut stream = TcpStream::connect(proxy_authority.as_str()).await?;
++    // Tunnel handshakes and subsequent HTTP writes should not wait for Nagle.
++    stream.set_nodelay(true)?;
+     let mut request = format!(
+         "CONNECT {destination} HTTP/1.1\r\nHost: {destination}\r\nProxy-Connection: keep-alive\r\n"
+     );
+     if let Some(username) = proxy.username {
+         let password = proxy.password.as_deref().unwrap_or("");
+         let encoded =
+             base64::engine::general_purpose::STANDARD.encode(format!("{username}:{password}"));
+         request.push_str(&format!("Proxy-Authorization: Basic {encoded}\r\n"));
+     }
+     request.push_str("\r\n");
+@@ -190,20 +194,22 @@ fn validate_connect_response(response: &[u8]) -> Result<(), BoxError> {
+ 
+ async fn connect_socks5_proxy(
+     proxy: UpstreamProxyConfig,
+     destination: Authority,
+ ) -> Result<Rewind<TcpStream>, BoxError> {
+     let proxy_authority = proxy
+         .destination
+         .authority()
+         .ok_or_else(|| invalid_input("SOCKS5 proxy has no authority"))?;
+     let mut stream = TcpStream::connect(proxy_authority.as_str()).await?;
++    // Tunnel handshakes and subsequent HTTP writes should not wait for Nagle.
++    stream.set_nodelay(true)?;
+     let authenticated = proxy.username.is_some();
+     if authenticated {
+         stream.write_all(&[5, 2, 0, 2]).await?;
+     } else {
+         stream.write_all(&[5, 1, 0]).await?;
+     }
+     let mut selection = [0_u8; 2];
+     stream.read_exact(&mut selection).await?;
+     if selection[0] != 5 || selection[1] == 0xff {
+         return Err(invalid_data("SOCKS5 proxy rejected authentication methods"));
+diff --git a/proxyapi/src/session.rs b/proxyapi/src/session.rs
+index 2b154af..ffcc318 100644
+--- a/proxyapi/src/session.rs
++++ b/proxyapi/src/session.rs
+@@ -219,20 +219,21 @@ impl SessionRecorder {
+     }
+ 
+     /// Apply a proxy event to the session. Pending and error events are not
+     /// persisted because they do not represent replayable wire exchanges.
+     pub fn record(&mut self, event: &ProxyEvent) {
+         match event {
+             ProxyEvent::RequestComplete {
+                 id,
+                 request,
+                 response,
++                ..
+             } => {
+                 let flow = CapturedFlow {
+                     id: *id,
+                     request: request.as_ref().clone(),
+                     response: response.as_ref().clone(),
+                 };
+                 if let Some(existing) = self.session.flows.iter_mut().find(|flow| flow.id == *id) {
+                     *existing = flow;
+                 } else {
+                     self.session.flows.push(flow);
+@@ -417,20 +418,22 @@ pub fn load_session(path: impl AsRef<Path>) -> Result<TrafficSession, SessionErr
+ /// Interfaces use this to display imported history through the same code path
+ /// as live traffic.
+ pub fn session_events(session: &TrafficSession) -> Vec<ProxyEvent> {
+     let http_events = session
+         .flows
+         .iter()
+         .map(|flow| ProxyEvent::RequestComplete {
+             id: flow.id,
+             request: Box::new(flow.request.clone()),
+             response: Box::new(flow.response.clone()),
++            body_file: None,
++            cancelled: false,
+         });
+     let websocket_events = session.websockets.iter().flat_map(|connection| {
+         let connected = std::iter::once(ProxyEvent::WebSocketConnected {
+             id: connection.id,
+             request: Box::new(connection.request.clone()),
+             response: Box::new(connection.response.clone()),
+         });
+         let frames = connection
+             .frames
+             .iter()

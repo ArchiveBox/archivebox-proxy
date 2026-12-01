@@ -12,13 +12,11 @@ COPY pyproject.toml uv.lock LICENSE README.md ./
 RUN --mount=type=cache,target=/build/target --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,target=/root/.cache \
     touch src/archivebox_proxy/engine/main.rs && \
     uv run --no-project --python 3.13 python bin/build_engine.py --locked --release && \
-    uv run --no-project --python 3.13 python bin/build_wheel.py --engine /build/target/release/archivebox-proxy-engine --out-dir /wheels && \
-    uv export --locked --no-dev --no-emit-project --output-file /wheels/constraints.txt
+    cp target/release/archivebox-proxy-engine /usr/local/bin/archivebox-proxy
 
-FROM python:3.13-slim-bookworm
-COPY --from=uv /uv /usr/local/bin/uv
-RUN --mount=type=bind,from=build,source=/wheels,target=/wheels \
-    uv venv /opt/proxy && uv pip install --python /opt/proxy/bin/python --no-cache --constraints /wheels/constraints.txt /wheels/*.whl
-ENV PATH=/opt/proxy/bin:$PATH
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates libgcc-s1 libstdc++6 && rm -rf /var/lib/apt/lists/*
+COPY --from=build /usr/local/bin/archivebox-proxy /usr/local/bin/archivebox-proxy
+COPY LICENSE src/archivebox_proxy/engine/patches/Proxelar.LICENSE-MIT /usr/share/licenses/archivebox-proxy/
 ENTRYPOINT ["archivebox-proxy"]
 CMD ["--http", "--bind", "0.0.0.0", "--data", "/data", "--no-record", "--no-replay"]

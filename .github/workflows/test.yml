@@ -37,7 +37,8 @@ jobs:
           uv run python bin/build_engine.py --fmt
           uv run python bin/build_engine.py --locked
           uv run python bin/build_engine.py --locked --clippy
-      - name: Install and check controller
+          uv run python bin/build_engine.py --locked --test
+      - name: Install and check CLI
         run: |
           uv sync --locked
           uv run ruff check .
@@ -93,7 +94,7 @@ jobs:
             sleep 1
           done
           jq -e 'select(.event == "finish" and .returncode == 0)' /tmp/hooks.jsonl >/dev/null
-          docker compose exec -T proxy uv run --no-project python - <<'PYCODE'
+          docker compose exec -T archivebox uv run --no-project python - <<'PYCODE'
           import json
           from pathlib import Path
           screenshots = list(Path('/data/archive').rglob('screenshot/screenshot.png'))

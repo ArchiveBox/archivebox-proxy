@@ -5,6 +5,7 @@ import json
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
 
+import pytest
 from test_proxy_live import Proxy
 
 
@@ -206,7 +207,10 @@ def test_http1_and_http2_share_identical_representations(tmp_path):
         proxy.close()
 
 
-def test_respect_headers_excludes_control_responses_and_expired_credentials(tmp_path):
+@pytest.mark.parametrize("respect_headers", [False, True])
+def test_cache_policy_for_control_responses_and_expired_credentials(
+    tmp_path, respect_headers
+):
     import sqlite3
     import time
     from urllib.parse import quote, urlencode
@@ -217,7 +221,9 @@ def test_respect_headers_excludes_control_responses_and_expired_credentials(tmp_
         "*",
         "--no-record",
         "--no-replay",
-        "--cache-respect-headers",
+        "--worker-policy",
+        "offline",
+        *(["--cache-respect-headers"] if respect_headers else []),
     )
     restrictions = [
         {"Cache-Control": "no-store"},
@@ -256,8 +262,17 @@ def test_respect_headers_excludes_control_responses_and_expired_credentials(tmp_
     ]
     try:
         for url in urls:
-            fields, _ = proxy.fetch(url)
+            fields, content = proxy.fetch(url)
             assert b"x-archivebox-proxy-cache: HIT" not in fields
+            if not respect_headers:
+                # Signed links and private/no-store responses must survive
+                # offline replay by default. A second online request could hide
+                # a missing cache entry by silently fetching the origin again.
+                proxy.wait_stored(url)
+                repeated, replayed = proxy.fetch(url, worker=True)
+                assert b"x-archivebox-proxy-cache: HIT" in repeated
+                assert replayed == content
+                continue
             deadline = time.monotonic() + 5
             while time.monotonic() < deadline:
                 log = proxy.log_path.read_text()
@@ -272,7 +287,9 @@ def test_respect_headers_excludes_control_responses_and_expired_credentials(tmp_
             repeated, _ = proxy.fetch(url)
             assert b"x-archivebox-proxy-cache: HIT" not in repeated
         with sqlite3.connect(proxy.data / "cache.sqlite3") as db:
-            assert db.execute("SELECT count(*) FROM responses").fetchone()[0] == 0
+            assert db.execute("SELECT count(*) FROM responses").fetchone()[0] == (
+                0 if respect_headers else len(urls)
+            )
     finally:
         proxy.close()
 

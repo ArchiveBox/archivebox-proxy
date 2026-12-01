@@ -1,240 +1,717 @@
-//! Briefly reuse controller-approved metadata; response bodies always stay on disk.
-//! Python remains authoritative for matching, freshness, and navigation side effects.
-use proxyapi_models::{HeaderBlock, HeaderField, ProxiedRequest};
+//! Persistent response cache. Bodies are immutable files; only metadata is kept in SQLite.
+use anyhow::{Context, Result, bail};
+use jiff::{civil::DateTime, fmt::temporal::Pieces, tz::TimeZone};
+use proxyapi_models::{HeaderBlock, ProxiedRequest};
+use regex::Regex;
+use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashMap,
-    fs::File,
-    mem::size_of,
+    collections::{HashMap, HashSet},
+    fs::{self, File, TryLockError},
+    io::{Read, Seek, Write},
     path::{Path, PathBuf},
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
-    },
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    sync::{Mutex, OnceLock},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
+use tempfile::NamedTempFile;
 
-const MAX_BYTES: usize = 4 * 1024 * 1024;
-const MAX_ENTRIES: usize = 1024;
+pub const DAY: f64 = 86400.0;
+const CHUNK: usize = 128 * 1024;
+const HOP: &[&str] = &[
+    "connection",
+    "proxy-connection",
+    "proxy-authorization",
+    "proxy-authenticate",
+    "te",
+    "keep-alive",
+    "transfer-encoding",
+    "upgrade",
+    "trailer",
+];
 
 pub struct Replay {
     pub status: u16,
-    pub headers: HeaderBlock,
-    pub file: File,
+    pub headers: Vec<(String, String)>,
     pub size: u64,
-}
-
-struct Grant {
-    filename: String,
-    status: u16,
-    size: u64,
-    deadline: Option<f64>,
-    headers: HeaderBlock,
-    remembered: Instant,
-    bytes: usize,
-}
-
-struct Entry {
-    grant: Arc<Grant>,
-    used: u64,
-}
-
-#[derive(Default)]
-struct Entries {
-    values: HashMap<[u8; 32], Entry>,
-    bytes: usize,
-    clock: u64,
+    pub file: File,
 }
 
 pub struct Cache {
-    entries: Mutex<Entries>,
-    bodies: PathBuf,
-    hits: AtomicU64,
+    pub root: PathBuf,
+    pub db: Mutex<Connection>,
+    pub blobs: PathBuf,
+    max_bytes: u64,
+    ttl: f64,
+    respect_headers: bool,
+    files: Mutex<()>,
+    used: Mutex<HashMap<String, f64>>,
+}
+
+pub fn epoch() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs_f64()
+}
+
+/// Existing Python rows represent raw header octets as Latin-1 code points.
+/// UTF-8 decoding here would change both cache identity and opaque replay headers.
+pub fn headers(block: &HeaderBlock) -> Vec<(String, String)> {
+    block
+        .iter()
+        .map(|h| (latin1(h.name()), latin1(h.value())))
+        .collect()
+}
+
+fn latin1(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| char::from(*b)).collect()
+}
+
+fn python_string(value: &str, out: &mut String) {
+    use std::fmt::Write;
+    out.push('"');
+    for c in value.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            ' '..='~' => out.push(c),
+            _ => {
+                let mut units = [0; 2];
+                for unit in c.encode_utf16(&mut units) {
+                    write!(out, "\\u{unit:04x}").unwrap();
+                }
+            }
+        }
+    }
+    out.push('"');
+}
+
+/// Keep Python's ensure_ascii=True and default separator spaces exactly: changing
+/// the JSON encoding would make every existing persistent cache entry a miss.
+pub fn fingerprint(request: &ProxiedRequest, key_headers: &str) -> String {
+    let mut fields = headers(request.headers());
+    if !fields.iter().any(|(k, _)| k.eq_ignore_ascii_case("host")) {
+        fields.push((
+            "host".into(),
+            request.uri().authority().map_or("", |a| a.as_str()).into(),
+        ));
+    }
+    let mut out = String::from("[");
+    python_string(request.method().as_str(), &mut out);
+    out.push_str(", ");
+    let uri = request.uri().to_string();
+    python_string(uri.split('#').next().unwrap_or(&uri), &mut out);
+    out.push_str(", ");
+    python_string(&hex::encode(Sha256::digest(request.body())), &mut out);
+    if key_headers == "*" {
+        let mut omitted: HashSet<String> = HOP.iter().map(|s| (*s).into()).collect();
+        omitted.extend(["content-length", "cache-control", "pragma"].map(String::from));
+        for (name, value) in &fields {
+            if name.eq_ignore_ascii_case("connection") {
+                omitted.extend(value.split(',').map(|v| v.trim().to_ascii_lowercase()));
+            }
+        }
+        let mut fields: Vec<_> = fields
+            .into_iter()
+            .map(|(k, v)| (k.to_ascii_lowercase(), v))
+            .filter(|(k, _)| !omitted.contains(k))
+            .collect();
+        // Stable sorting preserves duplicate field order, especially Cookie.
+        fields.sort_by(|a, b| a.0.cmp(&b.0));
+        out.push_str(", [");
+        for (i, (name, value)) in fields.iter().enumerate() {
+            if i != 0 {
+                out.push_str(", ");
+            }
+            out.push('[');
+            python_string(name, &mut out);
+            out.push_str(", ");
+            python_string(value, &mut out);
+            out.push(']');
+        }
+        out.push(']');
+    } else {
+        let fields: HashMap<_, _> = fields
+            .into_iter()
+            .map(|(k, v)| (k.to_ascii_lowercase(), v))
+            .collect();
+        for name in key_headers
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            out.push_str(", ");
+            python_string(
+                fields
+                    .get(&name.to_ascii_lowercase())
+                    .map_or("", String::as_str),
+                &mut out,
+            );
+        }
+    }
+    out.push(']');
+    hex::encode(Sha256::digest(out.as_bytes()))
+}
+
+pub fn response_headers(
+    fields: &[(String, String)],
+    length: u64,
+    method: &str,
+    status: u16,
+) -> Vec<(String, String)> {
+    let mut omitted: HashSet<String> = HOP.iter().map(|s| (*s).into()).collect();
+    omitted.insert("content-length".into());
+    for (name, value) in fields {
+        if name.eq_ignore_ascii_case("connection") {
+            omitted.extend(value.split(',').map(|v| v.trim().to_ascii_lowercase()));
+        }
+    }
+    let mut result: Vec<_> = fields
+        .iter()
+        .filter(|(k, _)| !k.starts_with(':') && !omitted.contains(&k.to_ascii_lowercase()))
+        .cloned()
+        .collect();
+    if status != 204 {
+        if method == "HEAD" {
+            result.extend(
+                fields
+                    .iter()
+                    .filter(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+                    .cloned(),
+            );
+        } else {
+            result.push(("Content-Length".into(), length.to_string()));
+        }
+    }
+    result
+}
+
+pub fn complete_response(
+    status: u16,
+    fields: &[(String, String)],
+    size: u64,
+    method: &str,
+) -> bool {
+    if method == "HEAD" || matches!(status, 204 | 205 | 304) {
+        return size == 0;
+    }
+    static RANGE: OnceLock<Regex> = OnceLock::new();
+    let range = RANGE.get_or_init(|| Regex::new(r"(?i)^bytes (\d+)-(\d+)/(\d+|\*)$").unwrap());
+    for (name, value) in fields {
+        if name.eq_ignore_ascii_case("content-length") {
+            if value.split(',').any(|s| {
+                s.trim().parse::<u64>().ok() != Some(size)
+                    || !s.trim().bytes().all(|b| b.is_ascii_digit())
+            }) {
+                return false;
+            }
+        } else if name.eq_ignore_ascii_case("content-range") && status == 206 {
+            let Some(c) = range.captures(value) else {
+                return false;
+            };
+            let (Ok(start), Ok(end)) = (c[1].parse::<u64>(), c[2].parse::<u64>()) else {
+                return false;
+            };
+            if end < start || end.checked_sub(start).and_then(|n| n.checked_add(1)) != Some(size) {
+                return false;
+            }
+            if &c[3] != "*" && c[3].parse::<u64>().map_or(true, |total| end >= total) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn http_date(value: &str) -> Option<f64> {
+    let date = httpdate::parse_http_date(value).ok()?;
+    Some(match date.duration_since(UNIX_EPOCH) {
+        Ok(value) => value.as_secs_f64(),
+        Err(value) => -value.duration().as_secs_f64(),
+    })
+}
+
+pub fn expiry(
+    fields: &[(String, String)],
+    now: f64,
+    minimum: f64,
+    respect_headers: bool,
+    status: u16,
+) -> f64 {
+    let hs: HashMap<_, _> = fields
+        .iter()
+        .map(|(k, v)| (k.to_ascii_lowercase(), v.as_str()))
+        .collect();
+    let cc = fields
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("cache-control"))
+        .map(|(_, v)| v.as_str())
+        .collect::<Vec<_>>()
+        .join(",");
+    static AGES: OnceLock<Regex> = OnceLock::new();
+    static SHARED: OnceLock<Regex> = OnceLock::new();
+    let ages: Vec<f64> = AGES
+        .get_or_init(|| Regex::new(r#"(?i)(?:^|[,\s])(?:s-maxage|max-age)\s*=\s*"?(\d+)"#).unwrap())
+        .captures_iter(&cc)
+        .filter_map(|c| c[1].parse().ok())
+        .collect();
+    let age = hs
+        .get("age")
+        .filter(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|v| v.parse::<f64>().ok())
+        .unwrap_or(0.0);
+    let mut lifetime = ages.iter().copied().fold(0.0, f64::max) - age;
+    if let Some(expires) = hs.get("expires").and_then(|v| http_date(v)) {
+        lifetime = lifetime.max(expires - now);
+    }
+    let mut expires = now + minimum.max(lifetime);
+    if !respect_headers {
+        return expires;
+    }
+    if cc.split(',').any(|s| {
+        matches!(
+            s.split('=')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase()
+                .as_str(),
+            "no-store" | "no-cache" | "private"
+        )
+    }) || fields
+        .iter()
+        .any(|(k, v)| k.eq_ignore_ascii_case("vary") && v.split(',').any(|v| v.trim() == "*"))
+    {
+        return now;
+    }
+    let shared: Vec<f64> = SHARED
+        .get_or_init(|| Regex::new(r#"(?i)(?:^|[,\s])s-maxage\s*=\s*"?(\d+)"#).unwrap())
+        .captures_iter(&cc)
+        .filter_map(|c| c[1].parse().ok())
+        .collect();
+    let strict = if shared.is_empty() { &ages } else { &shared };
+    if strict.iter().any(|age| *age != strict[0]) {
+        return now;
+    }
+    if let Some(seconds) = strict.first() {
+        let age = hs
+            .get("date")
+            .and_then(|v| http_date(v))
+            .map_or(age, |date| age.max(now - date));
+        expires = now + (seconds - age).max(0.0);
+    } else if hs.contains_key("expires") {
+        expires = now + lifetime.max(0.0);
+    }
+    if let Some(value) = hs.get("x-xet-token-expiration") {
+        if value.is_empty() || value.len() > 12 || !value.bytes().all(|b| b.is_ascii_digit()) {
+            return now;
+        }
+        expires = expires.min(value.parse::<f64>().unwrap_or(now));
+    }
+    if (300..400).contains(&status)
+        && let Some(location) = hs.get("location")
+    {
+        let query = location
+            .split_once('?')
+            .map_or("", |(_, q)| q.split('#').next().unwrap_or(""));
+        let query: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes())
+            .filter(|(_, v)| !v.is_empty())
+            .map(|(k, v)| (k.to_ascii_lowercase(), v.into_owned()))
+            .collect();
+        if query.contains_key("sig") {
+            let Some(nanos) = query.get("se").and_then(|v| {
+                // Timestamp reserves space for timezone offsets at year 9999;
+                // civil arithmetic accepts Python's full ISO datetime range.
+                let date = Pieces::parse(v).ok()?;
+                let offset = date.to_numeric_offset()?.seconds() as i128;
+                let civil = date.date().to_datetime(date.time()?);
+                let epoch = jiff::civil::date(1970, 1, 1).at(0, 0, 0, 0);
+                Some(civil.duration_since(epoch).as_nanos() - offset * 1_000_000_000)
+            }) else {
+                return now;
+            };
+            // Python's datetime truncates ISO fractions to microseconds. Casting
+            // an epoch-sized nanosecond integer first rounded some deadlines up
+            // by one float ULP, extending signed credentials past their expiry.
+            let micros = nanos.div_euclid(1000);
+            let seconds = if micros.unsigned_abs() <= (1u128 << 53) {
+                micros as f64 / 1e6
+            } else {
+                // Far-future dates exceed exact f64 integer microseconds. Split
+                // whole and fractional seconds before conversion in that case.
+                (micros / 1_000_000) as f64 + (micros % 1_000_000) as f64 / 1e6
+            };
+            expires = expires.min(seconds);
+        }
+        for prefix in ["x-amz-", "x-goog-"] {
+            if query.contains_key(&format!("{prefix}signature")) {
+                let Some(started) = query.get(&format!("{prefix}date")).and_then(|v| {
+                    DateTime::strptime("%Y%m%dT%H%M%SZ", v)
+                        .ok()
+                        .and_then(|date| date.to_zoned_datetime(TimeZone::UTC).ok())
+                }) else {
+                    return now;
+                };
+                let Some(seconds) = query.get(&format!("{prefix}expires")) else {
+                    return now;
+                };
+                if seconds.is_empty()
+                    || seconds.len() > 12
+                    || !seconds.bytes().all(|b| b.is_ascii_digit())
+                {
+                    return now;
+                }
+                expires = expires.min(
+                    started.timestamp().as_second() as f64 + seconds.parse::<f64>().unwrap_or(0.0),
+                );
+            }
+        }
+        if query.contains_key("signature")
+            && (query.contains_key("googleaccessid") || query.contains_key("awsaccesskeyid"))
+        {
+            let Some(deadline) = query.get("expires").and_then(|v| v.parse::<i64>().ok()) else {
+                return now;
+            };
+            expires = expires.min(deadline as f64);
+        }
+    }
+    expires
 }
 
 impl Cache {
-    pub fn new(data: &Path) -> Self {
-        Self {
-            entries: Mutex::new(Entries::default()),
-            bodies: data.join("bodies"),
-            hits: AtomicU64::new(0),
+    pub fn new(root: &Path, max_bytes: u64, ttl: f64, respect_headers: bool) -> Result<Self> {
+        fs::create_dir_all(root)?;
+        let root = root.canonicalize()?;
+        let blobs = root.join("bodies");
+        fs::create_dir_all(&blobs)?;
+        let db = Connection::open(root.join("cache.sqlite3"))?;
+        db.busy_timeout(Duration::from_secs(5))?;
+        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=OFF;
+            CREATE TABLE IF NOT EXISTS responses (key TEXT PRIMARY KEY, filename TEXT, status INTEGER, headers TEXT, size INTEGER, expires REAL, used REAL);
+            CREATE TABLE IF NOT EXISTS queue (url TEXT PRIMARY KEY, due REAL, submitted REAL, error TEXT);")?;
+        if db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))? < 1 {
+            // Legacy rows normalized incomplete bodies to their prefix length.
+            // Invalidate only rebuildable responses, preserving queued captures.
+            db.execute_batch("BEGIN; DELETE FROM responses; PRAGMA user_version=1; COMMIT;")?;
         }
-    }
-
-    pub fn take_hits(&self) -> u64 {
-        self.hits.swap(0, Ordering::Relaxed)
-    }
-
-    pub fn remember(&self, request: &ProxiedRequest, answer: &serde_json::Value) {
-        let Some(grant) = Grant::parse(answer) else {
-            return;
-        };
-        if grant.bytes > MAX_BYTES {
-            return;
-        }
-        let key = exact_key(request);
-        let Ok(mut entries) = self.entries.lock() else {
-            return;
-        };
-        if let Some(previous) = entries.values.remove(&key) {
-            entries.bytes -= previous.grant.bytes;
-        }
-        // Only insertion scans for eviction. Repeated hits have constant-time
-        // lookup, and both entry count and metadata bytes remain bounded.
-        while entries.values.len() >= MAX_ENTRIES || entries.bytes + grant.bytes > MAX_BYTES {
-            let Some(oldest) = entries
-                .values
-                .iter()
-                .min_by_key(|(_, entry)| entry.used)
-                .map(|(key, _)| *key)
-            else {
-                break;
-            };
-            if let Some(previous) = entries.values.remove(&oldest) {
-                entries.bytes -= previous.grant.bytes;
-            }
-        }
-        entries.clock = entries.clock.saturating_add(1);
-        let used = entries.clock;
-        entries.bytes += grant.bytes;
-        entries.values.insert(
-            key,
-            Entry {
-                grant: Arc::new(grant),
-                used,
-            },
-        );
-    }
-
-    pub async fn get(&self, request: &ProxiedRequest) -> Option<Replay> {
-        let key = exact_key(request);
-        let grant = {
-            let mut entries = self.entries.lock().ok()?;
-            entries.clock = entries.clock.saturating_add(1);
-            let used = entries.clock;
-            let entry = entries.values.get_mut(&key)?;
-            entry.used = used;
-            Arc::clone(&entry.grant)
-        };
-        let checked = Arc::clone(&grant);
-        let path = self.bodies.join(&grant.filename);
-        // Open/fstat may stall on a busy disk. Keep them off Tokio's network
-        // workers; no metadata lock is held across filesystem operations.
-        let replay = tokio::task::spawn_blocking(move || -> Option<Replay> {
-            if checked.expired() {
-                return None;
-            }
-            // Bodies are immutable by digest. Eviction before open falls back
-            // to Python; after open this descriptor survives unlink. The short
-            // metadata lifetime intentionally permits record changes and
-            // eviction order to take up to one second to become visible.
-            let file = File::open(path).ok()?;
-            let stat = file.metadata().ok()?;
-            if !stat.is_file() || stat.len() != checked.size || checked.expired() {
-                return None;
-            }
-            Some(Replay {
-                status: checked.status,
-                headers: checked.headers.clone(),
-                file,
-                size: checked.size,
-            })
+        Ok(Self {
+            root,
+            db: Mutex::new(db),
+            blobs,
+            max_bytes,
+            ttl,
+            respect_headers,
+            files: Mutex::new(()),
+            used: Mutex::new(HashMap::new()),
         })
-        .await
-        .ok()
-        .flatten();
-        // A concurrent controller answer may already have replaced this failed
-        // grant. Do not discard its newer authorization.
-        if replay.is_none()
-            && let Ok(mut entries) = self.entries.lock()
-            && entries
-                .values
-                .get(&key)
-                .is_some_and(|entry| Arc::ptr_eq(&entry.grant, &grant))
-            && let Some(previous) = entries.values.remove(&key)
-        {
-            entries.bytes -= previous.grant.bytes;
-        }
-        if replay.is_some() {
-            self.hits.fetch_add(1, Ordering::Relaxed);
-        }
-        replay
     }
-}
 
-impl Grant {
-    fn parse(answer: &serde_json::Value) -> Option<Self> {
-        let value = answer.get("cache")?;
-        let filename = value["filename"].as_str()?;
-        // The controller supplies a digest, never an arbitrary filesystem path.
-        if filename.len() != 64 || !filename.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-            return None;
-        }
-        let mut grant = Self {
-            filename: filename.to_owned(),
-            status: u16::try_from(answer["status"].as_u64()?).ok()?,
-            size: answer["size"].as_u64()?,
-            deadline: match value.get("deadline")? {
-                serde_json::Value::Null => None,
-                deadline => Some(deadline.as_f64()?),
-            },
-            headers: serde_json::from_value(answer.get("headers")?.clone()).ok()?,
-            remembered: Instant::now(),
-            bytes: 0,
+    pub fn get(&self, key: &str, historical: bool, method: &str) -> Result<Option<Replay>> {
+        let _files = self.files.lock().unwrap_or_else(|e| e.into_inner());
+        let row: Option<(String, u16, String, i64, f64)> = self
+            .db
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .query_row(
+                "SELECT filename,status,headers,size,expires FROM responses WHERE key=?",
+                [key],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()?;
+        let Some((filename, status, raw, size, expires)) = row else {
+            return Ok(None);
         };
-        if grant.deadline.is_some_and(|deadline| !deadline.is_finite()) || grant.expired() {
+        let size = u64::try_from(size).context("Invalid cached body size")?;
+        let fields: Vec<(String, String)> = serde_json::from_str(&raw)?;
+        let now = epoch();
+        if !historical
+            && (expires <= now
+                || self.respect_headers && expiry(&fields, now, self.ttl, true, status) <= now)
+        {
+            return Ok(None);
+        }
+        let file = if filename.len() == 64 && filename.bytes().all(|b| b.is_ascii_hexdigit()) {
+            File::open(self.blobs.join(filename)).ok()
+        } else {
+            None
+        };
+        let valid = file
+            .as_ref()
+            .and_then(|f| f.metadata().ok())
+            .is_some_and(|m| m.is_file() && m.len() == size)
+            && complete_response(status, &fields, size, method);
+        if !valid {
+            self.db
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .execute("DELETE FROM responses WHERE key=?", [key])?;
+            return Ok(None);
+        }
+        let mut used = self.used.lock().unwrap_or_else(|e| e.into_inner());
+        used.insert(key.to_owned(), now);
+        // Recency is approximate and bounded, independent of total cache size.
+        if used.len() > 4096
+            && let Some(old) = used.keys().next().cloned()
+        {
+            used.remove(&old);
+        }
+        Ok(Some(Replay {
+            status,
+            headers: fields,
+            size,
+            file: file.unwrap(),
+        }))
+    }
+
+    pub fn stage(&self) -> Result<NamedTempFile> {
+        let _files = self.files.lock().unwrap_or_else(|e| e.into_inner());
+        let file = tempfile::Builder::new()
+            .prefix(".tmp-")
+            .tempfile_in(&self.root)?;
+        // Kernel ownership survives PID reuse and disappears after SIGKILL.
+        file.as_file().lock()?;
+        Ok(file)
+    }
+
+    pub fn put(
+        &self,
+        key: &str,
+        status: u16,
+        fields: &[(String, String)],
+        payload: &mut File,
+        method: &str,
+    ) -> Result<bool> {
+        let size = payload.metadata()?.len();
+        let Some(expires) = self.accept(status, fields, size, method) else {
+            return Ok(false);
+        };
+        let mut staged = self.stage()?;
+        payload.rewind()?;
+        let (digest, copied) = copy_hash(payload, Some(staged.as_file_mut()))?;
+        payload.rewind()?;
+        if copied != size {
+            bail!("Capture size changed while publishing");
+        }
+        staged.flush()?;
+        self.publish(key, status, fields, size, method, expires, &digest, &staged)?;
+        Ok(true)
+    }
+
+    pub fn put_staged(
+        &self,
+        key: &str,
+        status: u16,
+        fields: &[(String, String)],
+        payload: &mut NamedTempFile,
+        method: &str,
+    ) -> Result<bool> {
+        let path = payload.path();
+        if path.parent() != Some(self.root.as_path())
+            || !path
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with(".tmp-"))
+        {
+            bail!("Payload is not a cache staging file");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let named = path.metadata()?;
+            let opened = payload.as_file().metadata()?;
+            if (named.dev(), named.ino()) != (opened.dev(), opened.ino()) {
+                bail!("Staging inode changed");
+            }
+        }
+        payload.flush()?;
+        let size = payload.as_file().metadata()?.len();
+        let Some(expires) = self.accept(status, fields, size, method) else {
+            return Ok(false);
+        };
+        payload.as_file_mut().rewind()?;
+        let (digest, copied) = copy_hash(payload.as_file_mut(), None)?;
+        payload.as_file_mut().rewind()?;
+        if copied != size {
+            bail!("Capture size changed while publishing");
+        }
+        self.publish(key, status, fields, size, method, expires, &digest, payload)?;
+        Ok(true)
+    }
+
+    fn accept(
+        &self,
+        status: u16,
+        fields: &[(String, String)],
+        size: u64,
+        method: &str,
+    ) -> Option<f64> {
+        if status < 200 || status == 304 || !complete_response(status, fields, size, method) {
             return None;
         }
-        // Count owned strings and decoded headers as well as fixed structures;
-        // the separate entry cap bounds hash-table/allocator bookkeeping too.
-        grant.bytes = size_of::<Grant>()
-            + size_of::<Entry>()
-            + 32
-            + grant.filename.capacity()
-            + grant
-                .headers
-                .iter()
-                .map(|field| size_of::<HeaderField>() + field.name().len() + field.value().len())
-                .sum::<usize>();
-        Some(grant)
+        let now = epoch();
+        let expires = expiry(fields, now, self.ttl, self.respect_headers, status);
+        (!self.respect_headers || expires > now).then_some(expires)
     }
 
-    fn expired(&self) -> bool {
-        self.remembered.elapsed() >= Duration::from_secs(1)
-            || self
-                .deadline
-                .is_some_and(|deadline| epoch().is_none_or(|now| now >= deadline))
+    #[allow(clippy::too_many_arguments)]
+    fn publish(
+        &self,
+        key: &str,
+        status: u16,
+        fields: &[(String, String)],
+        size: u64,
+        method: &str,
+        expires: f64,
+        digest: &str,
+        staged: &NamedTempFile,
+    ) -> Result<()> {
+        let _files = self.files.lock().unwrap_or_else(|e| e.into_inner());
+        let path = self.blobs.join(digest);
+        // Publish immutable bytes before the row. Existing open descriptors keep
+        // working during eviction; no transaction is held over hashing or copying.
+        if !path
+            .metadata()
+            .is_ok_and(|m| m.is_file() && m.len() == size)
+        {
+            fs::rename(staged.path(), &path)?;
+        }
+        self.db.lock().unwrap_or_else(|e| e.into_inner()).execute(
+            "INSERT OR REPLACE INTO responses VALUES (?,?,?,?,?,?,?)",
+            params![
+                key,
+                digest,
+                status,
+                serde_json::to_string(&response_headers(fields, size, method, status))?,
+                i64::try_from(size).context("Capture exceeds SQLite size range")?,
+                expires,
+                epoch()
+            ],
+        )?;
+        // An adopted inode has moved; duplicate-body staging can be removed now.
+        match fs::remove_file(staged.path()) {
+            Ok(()) => (),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e.into()),
+        }
+        Ok(())
+    }
+
+    pub fn prune(&self) -> Result<()> {
+        let rows: Vec<(String, String, i64)> = {
+            let mut db = self.db.lock().unwrap_or_else(|e| e.into_inner());
+            let tx = db.transaction()?;
+            let mut used = self.used.lock().unwrap_or_else(|e| e.into_inner());
+            for (key, time) in used.drain() {
+                tx.execute(
+                    "UPDATE responses SET used=? WHERE key=?",
+                    params![time, key],
+                )?;
+            }
+            drop(used);
+            tx.commit()?;
+            let mut statement =
+                db.prepare("SELECT key,filename,size FROM responses ORDER BY used DESC")?;
+            statement
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<rusqlite::Result<_>>()?
+        };
+        let mut kept = HashSet::new();
+        let mut used = 0u64;
+        let mut remove = Vec::new();
+        for (key, name, size) in rows {
+            let size = u64::try_from(size).context("Invalid cached body size")?;
+            let extra = if kept.contains(&name) { 0 } else { size };
+            if !self
+                .blobs
+                .join(&name)
+                .metadata()
+                .is_ok_and(|m| m.is_file() && m.len() == size)
+                || used.saturating_add(extra) > self.max_bytes
+            {
+                remove.push(key);
+            } else {
+                kept.insert(name);
+                used += extra;
+            }
+        }
+        {
+            let mut db = self.db.lock().unwrap_or_else(|e| e.into_inner());
+            let tx = db.transaction()?;
+            for key in remove {
+                tx.execute("DELETE FROM responses WHERE key=?", [key])?;
+            }
+            tx.commit()?;
+        }
+        // Approximate snapshots may evict a concurrent publication. Keep only
+        // each unlink locked, never the full scan or any disk read/write.
+        for entry in fs::read_dir(&self.blobs)? {
+            let path = entry?.path();
+            let _files = self.files.lock().unwrap_or_else(|e| e.into_inner());
+            if !kept.contains(&path.file_name().unwrap().to_string_lossy().into_owned()) {
+                remove_missing_ok(&path)?;
+            }
+        }
+        for entry in fs::read_dir(&self.root)? {
+            let path = entry?.path();
+            if !path
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with(".tmp-"))
+            {
+                continue;
+            }
+            let _files = self.files.lock().unwrap_or_else(|e| e.into_inner());
+            let file = match File::open(&path) {
+                Ok(f) => f,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+            };
+            match file.try_lock() {
+                Ok(()) => remove_missing_ok(&path)?,
+                Err(TryLockError::WouldBlock) => (),
+                Err(TryLockError::Error(e)) => return Err(e.into()),
+            }
+        }
+        Ok(())
+    }
+
+    pub fn enqueue(&self, url: &str, delay: f64) -> Result<()> {
+        self.db.lock().unwrap_or_else(|e|e.into_inner()).execute(
+            "INSERT INTO queue (url,due,submitted,error) VALUES (?,?,NULL,NULL) ON CONFLICT(url) DO UPDATE SET due=excluded.due,submitted=NULL,error=NULL WHERE (queue.submitted < ? OR queue.error IS NOT NULL) AND (queue.error IS NULL OR (queue.error NOT LIKE 'claimed by %' AND queue.error != 'started; inspect hooks.jsonl before resubmitting'))",
+            params![url,epoch()+delay,epoch()-DAY])?;
+        Ok(())
     }
 }
 
-fn epoch() -> Option<f64> {
-    Some(
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .ok()?
-            .as_secs_f64(),
-    )
+fn remove_missing_ok(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+    }
 }
 
-fn exact_key(request: &ProxiedRequest) -> [u8; 32] {
-    let mut hash = Sha256::new();
-    let mut field = |bytes: &[u8]| {
-        hash.update((bytes.len() as u64).to_le_bytes());
-        hash.update(bytes);
-    };
-    field(request.method().as_str().as_bytes());
-    field(request.uri().to_string().as_bytes());
-    field(format!("{:?}", request.version()).as_bytes());
-    field(&(request.headers().len() as u64).to_le_bytes());
-    for header in request.headers().iter() {
-        field(header.name());
-        field(header.value());
+fn copy_hash(input: &mut File, mut output: Option<&mut File>) -> Result<(String, u64)> {
+    let mut buffer = [0u8; CHUNK];
+    let mut digest = Sha256::new();
+    let mut size = 0;
+    loop {
+        let read = input.read(&mut buffer).context("Read capture body")?;
+        if read == 0 {
+            break;
+        }
+        digest.update(&buffer[..read]);
+        size += read as u64;
+        if let Some(output) = output.as_mut() {
+            output.write_all(&buffer[..read])?;
+        }
     }
-    field(request.body());
-    // Equal captured prefixes are not equal requests: the larger upload must
-    // still pass the controller's truncated-body exclusion. Capture timestamps
-    // and request IDs are deliberately absent because they do not select bytes.
-    field(&[u8::from(request.body_metadata().truncated)]);
-    field(&(request.body_metadata().total_seen as u64).to_le_bytes());
-    hash.finalize().into()
+    Ok((hex::encode(digest.finalize()), size))
 }
+
+#[cfg(test)]
+#[path = "cache_tests.rs"]
+mod tests;

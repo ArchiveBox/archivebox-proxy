@@ -6,12 +6,7 @@ readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE", "src/archivebox_proxy/engine/patches/Proxelar.LICENSE-MIT"]
 requires-python = ">=3.11"
-dependencies = [
-    "aiohttp>=3.12,<4",
-    "cryptography>=43",
-    "platformdirs>=4",
-    "warcio>=1.7.5,<2",
-]
+dependencies = []
 
 [project.urls]
 Homepage = "https://github.com/ArchiveBox/archivebox-proxy"

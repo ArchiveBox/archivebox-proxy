@@ -431,129 +431,66 @@ def test_shutdown_releases_pending_cache_lookups(tmp_path):
             proxy.close()
 
 
-def test_controller_restart_fails_lookup_closed_without_stopping_engine(tmp_path):
-    import asyncio
-    import os
-    import signal
-    import tempfile
-
-    from aiohttp import web
-    from test_proxy_live import port
-
-    from archivebox_proxy.cli import default_engine
-    from archivebox_proxy.server import Controller
-
-    async def scenario(socket_path):
-        data = tmp_path / "controller-restart"
-        data.mkdir()
-        listener = port()
-        token = "controller-restart-test"
-        controller = None
-        runner = None
-        engine = None
-
-        async def start_controller():
-            nonlocal controller, runner
-            controller = Controller(data, token, record=False, replay=False)
-            controller.base = "http://localhost"
-            runner = web.AppRunner(controller.app(), access_log=None)
-            await runner.setup()
-            await web.UnixSite(runner, str(socket_path)).start()
-
-        async def stop_controller():
-            nonlocal runner, controller
-            await runner.cleanup()
-            runner = None
-            controller.cache.close()
-            controller.archive.db.close()
-            controller = None
-
-        async def fetch(url):
-            client = await asyncio.create_subprocess_exec(
-                "curl",
-                "--noproxy",
-                "",
-                "--silent",
-                "--show-error",
-                "--max-time",
-                "10",
-                "--proxy",
-                f"http://127.0.0.1:{listener}",
-                "--cacert",
-                str(data / "ca/proxelar-ca.pem"),
-                "--dump-header",
-                "-",
-                url,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
+def test_metadata_failure_fails_lookup_closed_and_recovers_without_restart(tmp_path):
+    proxy = Proxy(
+        tmp_path / "metadata-failure",
+        "--no-record",
+        "--no-replay",
+        "--worker-policy",
+        "offline",
+    )
+    url = "https://news.ycombinator.com/y18.svg"
+    renamed = False
+    try:
+        _, original = proxy.fetch(url)
+        assert original.startswith(b"<svg ") and original.endswith(b"</svg>")
+        proxy.wait_stored(url)
+        fields, replayed = proxy.fetch(url, worker=True)
+        assert b"x-archivebox-proxy-cache: HIT" in fields
+        assert replayed == original
+        process = proxy.process.pid
+        # Break the actual metadata query while retaining every cached row and
+        # body. Both listeners must fail closed instead of fetching the origin.
+        with sqlite3.connect(proxy.data / "cache.sqlite3") as db:
+            db.execute("ALTER TABLE responses RENAME TO unavailable_responses")
+        renamed = True
+        for listener in (proxy.port, proxy.worker):
+            command = curl(proxy, url)
+            command[command.index("--proxy") + 1] = f"http://127.0.0.1:{listener}"
+            failed = subprocess.run(
+                command + ["--http1.1", "--dump-header", "-"],
+                capture_output=True,
+                check=True,
             )
-            response, error = await client.communicate()
-            assert client.returncode == 0, error
-            return response
-
-        log_path = tmp_path / "controller-restart-engine.log"
-        with log_path.open("wb") as log:
-            try:
-                await start_controller()
-                # The CLI normally owns both process lifetimes. Run its actual
-                # native executable against the real Controller app separately
-                # so controller shutdown cannot also terminate the engine.
-                engine = await asyncio.create_subprocess_exec(
-                    default_engine(),
-                    "--backend",
-                    "http://localhost",
-                    "--backend-socket",
-                    str(socket_path),
-                    "--ca-dir",
-                    str(data / "ca"),
-                    "--data",
-                    str(data),
-                    "--bind",
-                    f"127.0.0.1:{listener}",
-                    env={
-                        **os.environ,
-                        "ARCHIVEBOX_PROXY_BACKEND_TOKEN": token,
-                        "RUST_LOG": "warn",
-                    },
-                    stdout=log,
-                    stderr=log,
-                )
-                deadline = time.monotonic() + 5
-                while True:
-                    assert engine.returncode is None, log_path.read_text()
-                    try:
-                        _, writer = await asyncio.open_connection("127.0.0.1", listener)
-                    except OSError:
-                        assert time.monotonic() < deadline, log_path.read_text()
-                        await asyncio.sleep(0.01)
-                    else:
-                        writer.close()
-                        await writer.wait_closed()
-                        break
-                health = "http://archivebox-proxy.localhost/health"
-                assert (await fetch(health)).endswith(b'{"status":"ok"}\n')
-                await stop_controller()
-                failed = await fetch(health)
-                assert failed.startswith(b"HTTP/1.1 503"), failed
-                assert failed.endswith(b"Controller unavailable"), failed
-                assert engine.returncode is None, log_path.read_text()
-                await start_controller()
-                assert (await fetch(health)).endswith(b'{"status":"ok"}\n')
-                response = await fetch("https://news.ycombinator.com/y18.svg")
-                assert b"<svg " in response and response.endswith(b"</svg>"), response
-                assert engine.returncode is None, log_path.read_text()
-                assert "Controller lookup failed" in log_path.read_text()
-            finally:
-                if engine is not None and engine.returncode is None:
-                    engine.send_signal(signal.SIGINT)
-                    await asyncio.wait_for(engine.wait(), 5)
-                if runner is not None:
-                    await stop_controller()
-
-    # macOS limits Unix-domain socket paths to 104 bytes; pytest directories
-    # can exceed this. Match the CLI's existing short private socket directory.
-    with tempfile.TemporaryDirectory(prefix="abx-rpc-", dir="/tmp") as temporary:
-        asyncio.run(scenario(Path(temporary) / "controller.sock"))
+            assert b"HTTP/1.1 503" in failed.stdout, failed.stdout
+            assert b"x-archivebox-proxy-cache: error" in failed.stdout.lower()
+            assert failed.stdout.endswith(b"Cache unavailable"), failed.stdout
+            assert proxy.process.poll() is None, proxy.log_path.read_text()
+        # Leave the real failure in place across the normal maintenance tick.
+        # Pruning must report the error without terminating either listener.
+        deadline = time.monotonic() + 70
+        while "Cache maintenance failed" not in proxy.log_path.read_text():
+            assert proxy.process.poll() is None, proxy.log_path.read_text()
+            assert time.monotonic() < deadline, proxy.log_path.read_text()
+            time.sleep(0.1)
+        _, health = proxy.fetch(
+            "https://archivebox-proxy.localhost/health", worker=True
+        )
+        assert json.loads(health) == {"status": "ok"}
+        with sqlite3.connect(proxy.data / "cache.sqlite3") as db:
+            db.execute("ALTER TABLE unavailable_responses RENAME TO responses")
+        renamed = False
+        for worker in (False, True):
+            fields, replayed = proxy.fetch(url, worker=worker)
+            assert b"x-archivebox-proxy-cache: HIT" in fields
+            assert replayed == original
+        assert proxy.process.pid == process and proxy.process.poll() is None
+        assert "Cache lookup failed" in proxy.log_path.read_text()
+    finally:
+        if renamed:
+            with sqlite3.connect(proxy.data / "cache.sqlite3") as db:
+                db.execute("ALTER TABLE unavailable_responses RENAME TO responses")
+        proxy.close()
 
 
 def test_concurrent_response_spools_flush_before_replay(tmp_path):

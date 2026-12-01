@@ -298,7 +298,7 @@ def test_large_download_and_parallel_replay_use_bounded_memory(tmp_path):
     samples = []
 
     def monitor():
-        # Measure the shipped CLI and both native listener processes. File-backed
+        # Measure the shipped CLI and its native process. File-backed
         # page cache is reclaimable; process RSS exposes whole-body heap copies.
         while not stop.is_set():
             rows = [
@@ -357,7 +357,7 @@ def test_large_download_and_parallel_replay_use_bounded_memory(tmp_path):
         proxy.close()
 
 
-def test_concurrent_replay_burst_keeps_controller_connections_available(tmp_path):
+def test_concurrent_replay_burst_keeps_connections_available(tmp_path):
     proxy = Proxy(tmp_path / "burst", "--no-record", "--no-replay")
     url = "https://news.ycombinator.com/y18.svg"
     try:
@@ -427,9 +427,8 @@ def test_native_replay_refreshes_metadata_after_recording(tmp_path):
         assert b"x-archivebox-proxy-cache: HIT" not in fields
         assert json.loads(refreshed)["uuid"] != json.loads(original)["uuid"]
         proxy.wait_stored(url, worker=True)
-        # Native metadata deliberately permits a one-second stale window. Test
-        # the real refresh deadline instead of forcing per-hit synchronization.
-        time.sleep(1.05)
+        # Both listeners read the same committed metadata, so a completed store
+        # must be visible on the next lookup.
         fields, cached = proxy.fetch(url)
         assert b"x-archivebox-proxy-cache: HIT" in fields
         assert cached == refreshed

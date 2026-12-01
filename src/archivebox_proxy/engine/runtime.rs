@@ -1,0 +1,616 @@
+//! Cache policy runs inside Proxelar's interception future; bodies never cross an RPC.
+use crate::{
+    archive::Archive,
+    cache::{self, Cache, Replay},
+    cli::Args,
+    hooks,
+};
+use anyhow::Result;
+use bytes::Bytes;
+use futures_util::StreamExt;
+use proxyapi::{BodyFrame, InterceptDecision, ProxyBody, ProxyEvent};
+use proxyapi_models::{HeaderBlock, HeaderField, ProxiedRequest};
+use std::{
+    collections::HashMap,
+    io::{Seek, Write},
+    net::IpAddr,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+use tokio::sync::{Semaphore, mpsc, watch};
+use tokio::task::JoinSet;
+use tokio_util::sync::CancellationToken;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Outcome {
+    Pending,
+    Done,
+    Cancelled,
+    Block(u16),
+}
+struct Pending {
+    owner: (bool, u64),
+    started: Instant,
+    result: watch::Sender<Outcome>,
+}
+
+pub struct Runtime {
+    pub cache: Arc<Cache>,
+    pub archive: Arc<Archive>,
+    pub args: Arc<Args>,
+    pub stop: CancellationToken,
+    pending: Mutex<HashMap<String, Pending>>,
+    lookups: Semaphore,
+    log: Mutex<()>,
+}
+
+impl Runtime {
+    pub fn new(
+        cache: Arc<Cache>,
+        archive: Arc<Archive>,
+        args: Arc<Args>,
+        stop: CancellationToken,
+    ) -> Self {
+        Self {
+            cache,
+            archive,
+            args,
+            stop,
+            pending: Mutex::new(HashMap::new()),
+            lookups: Semaphore::new(4096),
+            log: Mutex::new(()),
+        }
+    }
+
+    fn policy(&self, worker: bool) -> &str {
+        if worker {
+            &self.args.worker_policy
+        } else {
+            &self.args.policy
+        }
+    }
+
+    fn excluded(&self, request: &ProxiedRequest) -> bool {
+        self.args
+            .cache_exclude
+            .as_ref()
+            .is_some_and(|regex| regex.is_match(&request.uri().to_string()))
+    }
+
+    pub async fn intercept(
+        self: Arc<Self>,
+        worker: bool,
+        id: u64,
+        request: ProxiedRequest,
+    ) -> InterceptDecision {
+        let Ok(_permit) = self.lookups.try_acquire() else {
+            return block(503, "Proxy busy");
+        };
+        match self.lookup(worker, id, &request).await {
+            Ok(decision) => decision,
+            Err(error) => {
+                // Disk/metadata failures must not turn an offline request into an
+                // origin fetch or terminate unrelated connections.
+                tracing::error!(request_id=id, error=%format!("{error:#}"), "Cache lookup failed");
+                self.finish(
+                    &cache::fingerprint(&request, &self.args.cache_key_headers),
+                    (worker, id),
+                    Outcome::Block(503),
+                );
+                block(503, "Cache unavailable")
+            }
+        }
+    }
+
+    async fn get(
+        self: &Arc<Self>,
+        key: &str,
+        historical: bool,
+        method: &str,
+    ) -> Result<Option<Replay>> {
+        let cache = self.cache.clone();
+        let key = key.to_owned();
+        let method = method.to_owned();
+        tokio::task::spawn_blocking(move || cache.get(&key, historical, &method)).await?
+    }
+
+    async fn lookup(
+        self: &Arc<Self>,
+        worker: bool,
+        id: u64,
+        request: &ProxiedRequest,
+    ) -> Result<InterceptDecision> {
+        let uri = request.uri().to_string();
+        let method = request.method().as_str();
+        let source = if worker { "worker" } else { "visitor" };
+        let policy = self.policy(worker);
+        if matches!(
+            uri.as_str(),
+            "http://archivebox-proxy.localhost/health"
+                | "https://archivebox-proxy.localhost/health"
+        ) {
+            return Ok(InterceptDecision::Respond {
+                status: 200,
+                headers: header_block(&[("Content-Type".into(), "application/json".into())])?,
+                body: Bytes::from_static(b"{\"status\":\"ok\"}\n"),
+            });
+        }
+        if self.args.public_only && !public_url(&uri) {
+            return Ok(block(403, "Public web destinations only"));
+        }
+        let navigation = self.args.record
+            && !worker
+            && request.headers().get("sec-fetch-mode") == Some(b"navigate")
+            && request.headers().get("sec-fetch-dest") == Some(b"document");
+        if navigation {
+            let this = self.clone();
+            let uri = uri.clone();
+            let method = method.to_owned();
+            tokio::task::spawn_blocking(move || -> Result<()> {
+                if !this.args.hook.is_empty() {
+                    this.cache.enqueue(&uri, 10.0)?;
+                }
+                let _lock = this.log.lock().unwrap_or_else(|e| e.into_inner());
+                hooks::append_log(
+                    &this.cache.root.join("navigations.jsonl"),
+                    &(serde_json::to_string(
+                        &serde_json::json!({"time":cache::epoch(),"url":uri,"method":method}),
+                    )? + "\n")
+                        .into_bytes(),
+                    false,
+                )
+            })
+            .await??;
+        }
+        if method == "CONNECT"
+            || request
+                .headers()
+                .get("upgrade")
+                .is_some_and(|v| v.eq_ignore_ascii_case(b"websocket"))
+            || request.body_metadata().truncated
+            || self.excluded(request)
+        {
+            return Ok(if policy == "offline" {
+                block(504, "Archive replay miss")
+            } else {
+                InterceptDecision::Forward
+            });
+        }
+        let key = cache::fingerprint(request, &self.args.cache_key_headers);
+        if self.args.cache
+            && policy != "record"
+            && let Some(hit) = self
+                .get(&key, matches!(policy, "replay" | "offline"), method)
+                .await?
+        {
+            tracing::info!("HIT {source} {id} {method} {uri}");
+            return replay(hit, method);
+        }
+        if self.args.replay && policy != "record" {
+            let archive = self.archive.clone();
+            let saved_request = request.clone();
+            if let Some((status, fields, mut file)) =
+                tokio::task::spawn_blocking(move || archive.lookup(&saved_request)).await??
+            {
+                let hit = if self.args.cache {
+                    let cache = self.cache.clone();
+                    let key = key.clone();
+                    let method = method.to_owned();
+                    tokio::task::spawn_blocking(move || -> Result<Option<Replay>> {
+                        cache.put(&key, status, &fields, &mut file, &method)?;
+                        cache.get(&key, false, &method)
+                    })
+                    .await??
+                } else {
+                    let size = file.metadata()?.len();
+                    cache::complete_response(status, &fields, size, method).then(|| Replay {
+                        status,
+                        headers: cache::response_headers(&fields, size, method, status),
+                        size,
+                        file,
+                    })
+                };
+                if let Some(hit) = hit {
+                    tracing::info!("ARCHIVE {source} {id} {method} {uri}");
+                    return replay(hit, method);
+                }
+            }
+        }
+        if self.args.cache && policy == "auto" {
+            loop {
+                let waiting = {
+                    let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(fill) = pending.get(&key) {
+                        Some(fill.result.subscribe())
+                    } else {
+                        pending.insert(
+                            key.clone(),
+                            Pending {
+                                owner: (worker, id),
+                                started: Instant::now(),
+                                result: watch::channel(Outcome::Pending).0,
+                            },
+                        );
+                        None
+                    }
+                };
+                let Some(mut waiting) = waiting else {
+                    break;
+                };
+                let outcome = loop {
+                    let outcome = *waiting.borrow_and_update();
+                    if outcome != Outcome::Pending {
+                        break outcome;
+                    }
+                    tokio::select! {
+                        _ = self.stop.cancelled() => return Ok(block(503,"Proxy shutting down")),
+                        changed = waiting.changed() => { if changed.is_err() { break Outcome::Done; } }
+                    }
+                };
+                if let Outcome::Block(status) = outcome {
+                    return Ok(block(status, "Upstream response incomplete"));
+                }
+                if let Some(hit) = self.get(&key, false, method).await? {
+                    tracing::info!("HIT {source} {id} {method} {uri}");
+                    return replay(hit, method);
+                }
+                if outcome != Outcome::Cancelled {
+                    break;
+                }
+                // A cancelled fill elects a single replacement under the same
+                // lock; an origin failure is shared without multiplying retries.
+            }
+        }
+        tracing::info!(
+            "{} {source} {id} {method} {uri}",
+            if policy == "offline" { "BLOCK" } else { "MISS" }
+        );
+        Ok(if policy == "offline" {
+            block(504, "Archive replay miss")
+        } else {
+            InterceptDecision::Forward
+        })
+    }
+
+    fn finish(&self, key: &str, owner: (bool, u64), outcome: Outcome) {
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if pending.get(key).is_some_and(|fill| fill.owner == owner)
+            && let Some(fill) = pending.remove(key)
+        {
+            fill.result.send_replace(outcome);
+        }
+    }
+
+    async fn event(self: Arc<Self>, worker: bool, event: ProxyEvent) -> Result<()> {
+        match event {
+            ProxyEvent::RequestComplete {
+                id,
+                request,
+                response,
+                body_file,
+                cancelled,
+            } => {
+                let key = cache::fingerprint(&request, &self.args.cache_key_headers);
+                let owner = (worker, id);
+                let source = if worker { "worker" } else { "visitor" };
+                let method = request.method().as_str();
+                if response
+                    .headers()
+                    .get("x-archivebox-proxy-cache")
+                    .is_some_and(|v| v == b"HIT" || v == b"ERROR")
+                {
+                    self.finish(&key, owner, Outcome::Block(response.status().as_u16()));
+                    return Ok(());
+                }
+                let mut outcome = Outcome::Done;
+                let result: Result<()> = async {
+                    if request.body_metadata().truncated || response.body_metadata().truncated {
+                        if response.body_metadata().truncated
+                            && (response.body_metadata().total_seen as u64) < self.args.body_limit
+                            && !request.body_metadata().truncated
+                        {
+                            outcome = if cancelled {
+                                Outcome::Cancelled
+                            } else {
+                                Outcome::Block(502)
+                            };
+                        }
+                        tracing::warn!(
+                            "Capture incomplete or exceeded body limit: {source} {id} {method} {}",
+                            request.uri()
+                        );
+                    } else if self.args.cache
+                        && self.policy(worker) != "offline"
+                        && !self.excluded(&request)
+                    {
+                        let fields = cache::headers(response.headers());
+                        let status = response.status().as_u16();
+                        let cache = self.cache.clone();
+                        let key = key.clone();
+                        let method = method.to_owned();
+                        let body = response.body().clone();
+                        // Proxelar already spooled the response on disk. Consume
+                        // its descriptor directly instead of serializing the body
+                        // through another HTTP client, socket, and Python buffer.
+                        let stored = tokio::task::spawn_blocking(move || -> Result<bool> {
+                            let mut file = if let Some(file) = body_file {
+                                file.try_clone()?
+                            } else {
+                                let mut file = tempfile::tempfile_in(&cache.root)?;
+                                file.write_all(&body)?;
+                                file
+                            };
+                            file.rewind()?;
+                            cache.put(&key, status, &fields, &mut file, &method)
+                        })
+                        .await??;
+                        tracing::info!(
+                            "{} {source} {id} {status} {} {}",
+                            if stored { "STORED" } else { "UNCACHED" },
+                            request.method(),
+                            request.uri()
+                        );
+                    }
+                    Ok(())
+                }
+                .await;
+                self.finish(
+                    &key,
+                    owner,
+                    if result.is_err() {
+                        Outcome::Block(503)
+                    } else {
+                        outcome
+                    },
+                );
+                result
+            }
+            ProxyEvent::RequestIntercepted { .. } => {
+                unreachable!("native interception does not enqueue lookups")
+            }
+            event => {
+                if matches!(event, ProxyEvent::Error { .. }) {
+                    for (_, fill) in self
+                        .pending
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .drain()
+                    {
+                        fill.result.send_replace(Outcome::Done);
+                    }
+                }
+                let this = self.clone();
+                tokio::task::spawn_blocking(move || -> Result<()> {
+                    let _lock = this.log.lock().unwrap_or_else(|e| e.into_inner());
+                    hooks::append_log(
+                        &this.cache.root.join("events.jsonl"),
+                        &(serde_json::to_string(&event)? + "\n").into_bytes(),
+                        false,
+                    )
+                })
+                .await?
+            }
+        }
+    }
+
+    pub async fn events(
+        self: Arc<Self>,
+        worker: bool,
+        mut events: mpsc::Receiver<ProxyEvent>,
+    ) -> Result<()> {
+        let mut jobs = JoinSet::new();
+        loop {
+            tokio::select! {
+                _=self.stop.cancelled()=>{events.close();break;},
+                Some(done)=jobs.join_next(),if !jobs.is_empty()=>{ report(done); },
+                event=events.recv()=>{
+                    let Some(event)=event else{break;};
+                    if jobs.len()>=128 && let Some(done)=jobs.join_next().await {report(done);}
+                    jobs.spawn(self.clone().event(worker,event));
+                }
+            }
+        }
+        while let Some(event) = events.recv().await {
+            if jobs.len() >= 128
+                && let Some(done) = jobs.join_next().await
+            {
+                report(done);
+            }
+            jobs.spawn(self.clone().event(worker, event));
+        }
+        while let Some(done) = jobs.join_next().await {
+            report(done);
+        }
+        Ok(())
+    }
+
+    pub async fn maintenance(self: Arc<Self>) -> Result<()> {
+        loop {
+            {
+                let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+                pending.retain(|_, fill| {
+                    if fill.started.elapsed() < Duration::from_secs(120) {
+                        true
+                    } else {
+                        fill.result.send_replace(Outcome::Done);
+                        false
+                    }
+                });
+            }
+            let this = self.clone();
+            // Maintenance failure must not stop healthy listeners. Keep each
+            // operation independent so a cache error cannot prevent archive
+            // discovery; the next attempt remains the normal scheduled tick.
+            if let Err(error) = tokio::task::spawn_blocking(move || {
+                if this.args.cache
+                    && let Err(error) = this.cache.prune()
+                {
+                    tracing::error!(error=%format!("{error:#}"), "Cache maintenance failed");
+                }
+                if this.args.replay
+                    && let Err(error) = this.archive.refresh()
+                {
+                    tracing::error!(error=%format!("{error:#}"), "Archive maintenance failed");
+                }
+            })
+            .await
+            {
+                tracing::error!(%error, "Maintenance task failed");
+            }
+            tokio::select! {_=self.stop.cancelled()=>break,_=tokio::time::sleep(Duration::from_secs(60))=>{}}
+        }
+        Ok(())
+    }
+}
+
+fn report(done: Result<Result<()>, tokio::task::JoinError>) {
+    match done {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => tracing::error!(%error,"Capture persistence failed"),
+        Err(error) => tracing::error!(%error,"Capture task failed"),
+    }
+}
+fn block(status: u16, message: &'static str) -> InterceptDecision {
+    InterceptDecision::Block {
+        status,
+        body: Bytes::from_static(message.as_bytes()),
+    }
+}
+fn header_block(fields: &[(String, String)]) -> Result<HeaderBlock> {
+    let mut headers = HeaderBlock::new();
+    for (name, value) in fields {
+        let bytes = if value.chars().all(|c| (c as u32) <= 255) {
+            value.chars().map(|c| c as u8).collect()
+        } else {
+            value.as_bytes().to_vec()
+        };
+        headers.push(HeaderField::new(name.as_bytes(), bytes)?);
+    }
+    Ok(headers)
+}
+fn replay(mut hit: Replay, method: &str) -> Result<InterceptDecision> {
+    hit.headers
+        .retain(|(name, _)| !name.eq_ignore_ascii_case("x-archivebox-proxy-cache"));
+    hit.headers
+        .push(("X-ArchiveBox-Proxy-Cache".into(), "HIT".into()));
+    let headers = match header_block(&hit.headers).and_then(|headers| {
+        http::StatusCode::from_u16(hit.status)?;
+        Ok(headers)
+    }) {
+        Ok(headers) => headers,
+        Err(error) => {
+            tracing::warn!(%error,"Local replay failed");
+            return Ok(block(504, "Archive replay unavailable"));
+        }
+    };
+    let size = if method == "HEAD" { 0 } else { hit.size };
+    use tokio::io::AsyncReadExt;
+    let stream = tokio_util::io::ReaderStream::with_capacity(
+        tokio::fs::File::from_std(hit.file).take(size),
+        size.clamp(1, 128 * 1024) as usize,
+    )
+    .map(|chunk| {
+        chunk.map(BodyFrame::Data).map_err(|error| {
+            proxelar_proto::ProtocolError::new(proxelar_proto::ErrorKind::Io, error.to_string())
+        })
+    });
+    Ok(InterceptDecision::RespondStream {
+        status: hit.status,
+        headers,
+        body: ProxyBody::new(stream)
+            .with_trailer_hint(false)
+            .with_exact_length(size),
+    })
+}
+fn public_url(uri: &str) -> bool {
+    let Ok(url) = url::Url::parse(uri) else {
+        return false;
+    };
+    if !matches!(url.scheme(), "http" | "https")
+        || !matches!(url.port(), None | Some(80) | Some(443))
+    {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let host = host
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if host == "localhost"
+        || [".localhost", ".local", ".internal", ".home.arpa"]
+            .iter()
+            .any(|suffix| host.ends_with(suffix))
+    {
+        return false;
+    }
+    match host.parse::<IpAddr>() {
+        Ok(ip) => public_ip(ip),
+        Err(_) => true,
+    }
+}
+fn public_ip(ip: IpAddr) -> bool {
+    use std::sync::OnceLock;
+    if let IpAddr::V6(ip) = ip
+        && let Some(v4) = ip.to_ipv4_mapped()
+    {
+        return public_ip(IpAddr::V4(v4));
+    }
+    if ip.is_multicast() {
+        return false;
+    }
+    // Preserve the existing public-only filter across the runtime migration,
+    // including IANA special-use ranges and their globally routed exceptions.
+    // The deployment firewall still checks the address actually dialed.
+    static RANGES: OnceLock<(Vec<ipnet::IpNet>, Vec<ipnet::IpNet>)> = OnceLock::new();
+    let (private, exceptions) = RANGES.get_or_init(|| {
+        let private = [
+            "0.0.0.0/8",
+            "10.0.0.0/8",
+            "100.64.0.0/10",
+            "127.0.0.0/8",
+            "169.254.0.0/16",
+            "172.16.0.0/12",
+            "192.0.0.0/24",
+            "192.0.2.0/24",
+            "192.168.0.0/16",
+            "198.18.0.0/15",
+            "198.51.100.0/24",
+            "203.0.113.0/24",
+            "240.0.0.0/4",
+            "::1/128",
+            "::/128",
+            "64:ff9b:1::/48",
+            "100::/64",
+            "2001::/23",
+            "2001:db8::/32",
+            "2002::/16",
+            "3fff::/20",
+            "fc00::/7",
+            "fe80::/10",
+        ];
+        let exceptions = [
+            "192.0.0.9/32",
+            "192.0.0.10/32",
+            "2001:1::1/128",
+            "2001:1::2/128",
+            "2001:3::/32",
+            "2001:4:112::/48",
+            "2001:20::/28",
+            "2001:30::/28",
+        ];
+        (
+            private
+                .into_iter()
+                .map(|v| v.parse().expect("valid special-use network"))
+                .collect(),
+            exceptions
+                .into_iter()
+                .map(|v| v.parse().expect("valid special-use exception"))
+                .collect(),
+        )
+    });
+    !private.iter().any(|range| range.contains(&ip))
+        || exceptions.iter().any(|range| range.contains(&ip))
+}
