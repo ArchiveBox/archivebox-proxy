@@ -142,10 +142,12 @@ def test_flags_override_environment_and_offline_never_forwards(tmp_path):
             check=True,
         )
         assert result.stdout == b"Archive replay miss504"
-        log = (tmp_path / "cache.log").read_text()
-        assert "BLOCK worker" in log
     finally:
         proxy.close()
+    # HTTP completion can precede the asynchronous log writer. Normal shutdown
+    # drains that queue, so inspect the access log after the CLI has exited.
+    log = (tmp_path / "cache.log").read_text()
+    assert "BLOCK worker" in log
 
 
 @pytest.mark.parametrize(

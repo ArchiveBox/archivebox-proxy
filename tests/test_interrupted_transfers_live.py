@@ -11,6 +11,7 @@ import subprocess
 import time
 from pathlib import Path
 
+import pytest
 from test_proxy_live import Proxy
 
 
@@ -30,6 +31,72 @@ def curl(proxy, url):
         str(proxy.data / "ca/proxelar-ca.pem"),
         url,
     ]
+
+
+@pytest.mark.parametrize("method", ["GET", "POST"])
+def test_cancelled_http2_leader_before_headers_releases_followers(tmp_path, method):
+    proxy = Proxy(tmp_path / "before-headers", "--no-record", "--no-replay")
+    url = "https://httpbingo.org/delay/3?cancel-before-headers=1"
+    command = curl(proxy, url) + ["--http2", "--request", method]
+    if method == "POST":
+        command += ["--data", "url=https://news.ycombinator.com/"]
+    children = []
+    try:
+        leader = subprocess.Popen(
+            command, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+        )
+        children.append(leader)
+        deadline = time.monotonic() + 5
+        while not any(
+            "MISS visitor" in line and url in line
+            for line in proxy.log_path.read_text().splitlines()
+        ):
+            assert time.monotonic() < deadline, proxy.log_path.read_text()
+            time.sleep(0.01)
+        cancelled_waiters = [
+            subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            for _ in range(2)
+        ]
+        children.extend(cancelled_waiters)
+        time.sleep(0.2)
+        for waiter in cancelled_waiters:
+            waiter.terminate()
+            waiter.communicate(timeout=2)
+        # Cancel during the origin's delayed headers, before response-body
+        # capture exists. HTTP/2 drops the entire service future at this point.
+        # The cancelled waiters may still be awaiting lookup: if one inherits
+        # the fill, its failed intercept delivery must immediately release it.
+        assert leader.poll() is None
+        leader.terminate()
+        content, _ = leader.communicate(timeout=2)
+        assert content == b""
+        followers = [
+            subprocess.Popen(
+                command + ["--dump-header", str(tmp_path / f"follower-{i}.headers")],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            for i in range(8)
+        ]
+        children.extend(followers)
+        completed = [follower.communicate(timeout=8) for follower in followers]
+        assert all(follower.returncode == 0 for follower in followers), completed
+        assert all(json.loads(body)["url"] == url for body, _ in completed)
+        assert all(body == completed[0][0] for body, _ in completed)
+        fields = [(tmp_path / f"follower-{i}.headers").read_text() for i in range(8)]
+        assert all("HTTP/2 200" in headers for headers in fields)
+        assert sum("x-archivebox-proxy-cache: hit" in h.lower() for h in fields) == 7
+        with sqlite3.connect(proxy.data / "cache.sqlite3") as db:
+            assert db.execute("SELECT status,size FROM responses").fetchall() == [
+                (200, len(completed[0][0]))
+            ]
+        assert "Capture incomplete" in proxy.log_path.read_text()
+    finally:
+        for child in children:
+            if child.poll() is None:
+                child.kill()
+                child.communicate(timeout=2)
+        proxy.close()
 
 
 def test_cancelled_cold_leader_releases_follower_without_caching_prefix(tmp_path):

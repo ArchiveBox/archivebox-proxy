@@ -408,7 +408,37 @@ async fn dispatch_event(
             // oneshot receiver then disappears and resolve returns false: only
             // this response is discarded. The dispatch boundary isolates failed
             // controller requests without permitting them to reach an origin.
-            let _ = intercept.resolve(id, decision);
+            let forwarding = matches!(&decision, InterceptDecision::Forward);
+            if !intercept.resolve(id, decision) && forwarding {
+                // A cancellation event can arrive before the controller claims
+                // this fill. Resolve failure is observed after /lookup returns,
+                // so release the same owner again now that its claim exists.
+                // Owner checks make a late duplicate harmless to replacements.
+                let response = ProxiedResponse::new_with_body_metadata(
+                    reqwest::StatusCode::BAD_GATEWAY,
+                    request.version(),
+                    proxyapi_models::HeaderBlock::new(),
+                    bytes::Bytes::new(),
+                    proxyapi_models::BodyMetadata {
+                        truncated: true,
+                        total_seen: 0,
+                    },
+                    request.time(),
+                );
+                client
+                    .post(format!("{backend}/event"))
+                    .bearer_auth(&token)
+                    .header("X-ArchiveBox-Proxy-Worker", worker.to_string())
+                    .json(&serde_json::json!({"RequestComplete": {
+                        "id": id,
+                        "request": request_json(&request)?,
+                        "response": response_json(&response)?,
+                        "cancelled": true,
+                    }}))
+                    .send()
+                    .await?
+                    .error_for_status()?;
+            }
         }
         other => {
             let mut response_body = None;

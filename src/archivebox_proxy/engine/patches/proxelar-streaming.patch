@@ -177,7 +177,7 @@
          },
      );
  }
-@@ -522,6 +526,7 @@
+@@ -522,7 +526,38 @@
      pending_id: Option<u64>,
      intercept: Option<Arc<InterceptConfig>>,
      body_capture_limit: Option<usize>,
@@ -185,7 +185,38 @@
      route_rules: Option<Arc<crate::rules::RouteRules>>,
      #[cfg(feature = "scripting")]
      script_engine: Option<Arc<crate::scripting::ScriptEngine>>,
-@@ -548,6 +553,7 @@
++}
++
++impl Drop for CapturingHandler {
++    fn drop(&mut self) {
++        let Some(id) = self.pending_id.take() else {
++            return;
++        };
++        if let Some(intercept) = &self.intercept {
++            // A reset before the controller replies must not retain its sender.
++            let _ = intercept.resolve(id, InterceptDecision::Block {
++                status: 503, body: Bytes::new(),
++            });
++        }
++        let Some(request) = self.take_captured_request() else {
++            return;
++        };
++        // HTTP/2 cancels the service future on RST_STREAM, including while
++        // awaiting upstream headers. Response-body capture does not exist yet
++        // then. Ownership moves out of this handler when response capture (or
++        // WebSocket handling) starts, so this is exactly the uncovered interval.
++        let response = ProxiedResponse::new_with_body_metadata(
++            http::StatusCode::BAD_GATEWAY,
++            request.version(),
++            HeaderBlock::new(),
++            Bytes::new(),
++            BodyMetadata { truncated: true, total_seen: 0 },
++            now_millis(),
++        );
++        send_request_complete(&self.event_tx, id, request, response, None, true);
++    }
+ }
+@@ -548,6 +583,7 @@
              pending_id: None,
              intercept: None,
              body_capture_limit: DEFAULT_BODY_CAPTURE_LIMIT,
@@ -193,7 +224,7 @@
              route_rules: None,
              #[cfg(feature = "scripting")]
              script_engine: None,
-@@ -559,6 +565,22 @@
+@@ -559,6 +595,22 @@
      /// `None` means unlimited capture. `Some(limit)` streams bodies above the
      /// limit through unchanged and captures only up to the configured limit.
      #[must_use]
@@ -216,7 +247,7 @@
      pub fn with_body_capture_limit(mut self, limit: Option<usize>) -> Self {
          self.body_capture_limit = limit;
          self
-@@ -721,6 +743,27 @@
+@@ -721,6 +773,27 @@
                              }
                              return None;
                          }
@@ -244,7 +275,7 @@
                          Ok(Ok(InterceptDecision::Block { status, body })) => {
                              let status_code = http::StatusCode::from_u16(status)
                                  .unwrap_or(http::StatusCode::BAD_GATEWAY);
-@@ -889,7 +932,10 @@
+@@ -889,7 +962,10 @@
          let request = self.take_captured_request_state();
          let id = self.pending_id.take().unwrap_or_else(next_id);
          let event_tx = self.event_tx_clone();
@@ -256,7 +287,7 @@
          let response_capture_for_body = response_capture.clone();
          let method = match request.as_ref() {
              Some(CapturedRequest::Buffered(request)) => request.method(),
-@@ -925,12 +971,12 @@
+@@ -925,12 +1001,12 @@
  
              match request {
                  CapturedRequest::Buffered(request) => {
@@ -271,7 +302,7 @@
                      });
                  }
              }
-@@ -1060,6 +1106,8 @@
+@@ -1060,6 +1136,8 @@
                  id,
                  request: Box::new(request),
                  response: Box::new(proxied_response),
@@ -280,7 +311,7 @@
              };
              self.send_event(event);
          }
-@@ -1083,7 +1131,7 @@
+@@ -1083,7 +1161,7 @@
                  Request::from_parts(parts, body::collected(body))
              }
              RequestBody::Streaming { captured, body } => {
@@ -289,7 +320,7 @@
                  let done = Arc::new(Notify::new());
                  self.captured_request = Some(CapturedRequest::streaming(
                      &parts,
-@@ -1091,7 +1139,7 @@
+@@ -1091,7 +1169,7 @@
                      Arc::clone(&done),
                      now_millis(),
                  ));
@@ -298,7 +329,7 @@
                  Request::from_parts(
                      parts,
                      body::capture(body, capture, move || done.notify_one()),
-@@ -1122,7 +1170,7 @@
+@@ -1122,7 +1200,7 @@
                      body,
                  }) => {
                      let (captured, metadata) =
@@ -307,7 +338,7 @@
                              BodyCollection::Complete(body) => {
                                  let metadata = BodyMetadata::complete(body.data.len());
                                  (body.data, metadata)
-@@ -1163,7 +1211,7 @@
+@@ -1163,7 +1241,7 @@
              }
          }
          if !self.should_buffer_request() {
@@ -316,7 +347,7 @@
              let done = Arc::new(Notify::new());
              self.captured_request = Some(CapturedRequest::streaming(
                  &parts,
-@@ -1178,17 +1226,29 @@
+@@ -1178,17 +1256,29 @@
              return CompatRequestOrResponse::Request(req);
          }
  
@@ -351,11 +382,15 @@
              }
          };
  
-@@ -1386,6 +1446,23 @@
+@@ -1386,6 +1476,27 @@
                                  });
                              return CompatRequestOrResponse::Response(response);
                          }
 +                        Ok(Ok(InterceptDecision::RespondStream { status, headers, body })) => {
++                            // Successful streamed replay has no pending fill or
++                            // capture. Disarm cancellation before returning it.
++                            self.pending_id.take();
++                            self.captured_request.take();
 +                            // A cache HIT is already persisted and logged. Return
 +                            // the stream directly, without buffering or capturing
 +                            // it a second time just to emit another completion.
