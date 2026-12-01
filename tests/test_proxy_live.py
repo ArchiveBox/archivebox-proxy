@@ -245,3 +245,65 @@ def test_offline_cli_replays_existing_wacz_into_independent_cache(tmp_path):
         assert not (archive / "cache.sqlite3").exists()
     finally:
         p.close()
+
+
+def test_live_npr_feed_with_connection_transfer_encoding(tmp_path):
+    import xml.etree.ElementTree as ET
+
+    # NPR nominates Transfer-Encoding in Connection while sending chunked XML.
+    # Exercise both client protocols against the actual response, with caching
+    # disabled so an HTTP/2 replay cannot hide a broken upstream HTTP/1 parser.
+    proxy = Proxy(tmp_path / "npr", "--no-record", "--no-replay", "--no-cache")
+    try:
+        for protocol in ("--http1.1", "--http2"):
+            output = tmp_path / f"{protocol}.xml"
+            result = subprocess.run(
+                [
+                    "curl",
+                    "--noproxy",
+                    "",
+                    "--fail",
+                    "--silent",
+                    "--show-error",
+                    "--max-time",
+                    "30",
+                    protocol,
+                    "--proxy",
+                    f"http://127.0.0.1:{proxy.port}",
+                    "--cacert",
+                    str(proxy.data / "ca/proxelar-ca.pem"),
+                    "--output",
+                    str(output),
+                    "https://feeds.npr.org/510289/podcast.xml",
+                ],
+                capture_output=True,
+                check=False,
+            )
+            assert result.returncode == 0, result.stderr.decode()
+            # Parsing through EOF detects truncated/chunk-framed output even
+            # when its leading bytes look like a successful RSS document.
+            feed = ET.parse(output).getroot()
+            assert feed.tag == "rss"
+            assert feed.findtext("channel/title") == "Planet Money"
+            enclosures = feed.findall("channel/item/enclosure")
+            assert enclosures
+            assert all(item.attrib["url"].startswith("https://") for item in enclosures)
+
+        # The response exception must not relax client request framing checks.
+        for fields in (
+            "Connection: Transfer-Encoding\r\nTransfer-Encoding: chunked\r\n",
+            "Content-Length: 0\r\nTransfer-Encoding: chunked\r\n",
+            "Connection: Content-Length\r\nContent-Length: 0\r\n",
+        ):
+            with socket.create_connection(
+                ("127.0.0.1", proxy.port), timeout=5
+            ) as client:
+                client.sendall(
+                    (
+                        "POST http://httpbingo.org/post HTTP/1.1\r\n"
+                        "Host: httpbingo.org\r\n" + fields + "\r\n0\r\n\r\n"
+                    ).encode()
+                )
+                assert client.recv(4096).startswith(b"HTTP/1.1 400 ")
+    finally:
+        proxy.close()
