@@ -63,6 +63,10 @@ x-archivebox: &archivebox
 services:
   proxy:
     <<: *archivebox
+    # Each live client and streamed cache file needs a descriptor. Docker's
+    # inherited 1024-file limit cannot support thousands of connections.
+    ulimits:
+      nofile: {soft: 65536, hard: 65536}
     command:
       - /bin/sh
       - -ec

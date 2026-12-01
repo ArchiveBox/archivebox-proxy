@@ -158,7 +158,7 @@ async fn main() -> Result<()> {
                 // leader. They must not occupy its bounded persistence workers.
                 // Reject excess lookups without blocking completion admission.
                 if let ProxyEvent::RequestIntercepted { id, .. } = &event {
-                    if lookups.len() >= 1024 {
+                    if lookups.len() >= 4096 {
                         let _ = intercept.resolve(*id, InterceptDecision::Block {
                             status: 503, body: bytes::Bytes::from_static(b"Proxy busy"),
                         });
@@ -272,9 +272,11 @@ async fn dispatch_event(
     match event {
         ProxyEvent::RequestIntercepted { id, request } => {
             if let Some(replay) = cache.get(&request).await {
+                // Thousands of small responses need thousands of small buffers.
+                // Large downloads still use fixed-size chunks with backpressure.
                 let stream = tokio_util::io::ReaderStream::with_capacity(
                     tokio::fs::File::from_std(replay.file),
-                    64 * 1024,
+                    replay.size.clamp(1, 64 * 1024) as usize,
                 )
                 .map(|chunk| {
                     chunk

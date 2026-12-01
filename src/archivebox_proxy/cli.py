@@ -600,9 +600,9 @@ async def serve(args):
             await asyncio.to_thread(controller.archive.refresh)
         await runner.setup()
         backend_socket = str(Path(backend.name) / "controller.sock")
-        # Both native listeners admit up to 1024 lookups and 128 capture events.
-        # The default 128-entry Unix accept queue returns EAGAIN during ordinary
-        # connection bursts even with ample file descriptors and memory.
+        # Native listeners admit thousands of asynchronous lookups. The default
+        # 128-entry Unix accept queue returns EAGAIN during connection bursts
+        # even with ample file descriptors and memory.
         site = web.UnixSite(runner, backend_socket, backlog=4096)
         await site.start()
         controller.base = "http://localhost"

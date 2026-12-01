@@ -367,7 +367,7 @@ def test_concurrent_replay_burst_keeps_controller_connections_available(tmp_path
         config.write_text(
             "".join(
                 f'url = "{url}"\noutput = "{tmp_path / str(index)}"\n'
-                for index in range(512)
+                for index in range(2048)
             )
         )
         # One real curl process opens the burst without hundreds of load-generator
@@ -379,7 +379,7 @@ def test_concurrent_replay_burst_keeps_controller_connections_available(tmp_path
                 "--parallel",
                 "--parallel-immediate",
                 "--parallel-max",
-                "512",
+                "2048",
                 "--http1.1",
                 "--silent",
                 "--show-error",
@@ -402,9 +402,9 @@ def test_concurrent_replay_burst_keeps_controller_connections_available(tmp_path
             check=False,
         )
         assert result.returncode == 0, result.stderr
-        assert result.stdout.splitlines() == ["200 HIT"] * 512
+        assert result.stdout.splitlines() == ["200 HIT"] * 2048
         assert all(
-            (tmp_path / str(index)).read_bytes() == original for index in range(512)
+            (tmp_path / str(index)).read_bytes() == original for index in range(2048)
         )
         assert proxy.process.poll() is None
     finally:
