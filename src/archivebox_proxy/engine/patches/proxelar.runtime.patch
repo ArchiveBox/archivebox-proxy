@@ -1,0 +1,33 @@
+--- a/proxyapi/src/handler.rs
++++ b/proxyapi/src/handler.rs
+@@ -360,6 +360,11 @@
+     let mut builder = Response::builder().status(status);
+     if let Some(response_headers) = builder.headers_mut() {
+         *response_headers = headers;
++        // ArchiveBox clients distinguish proxy errors from cacheable origin
++        // errors. This helper builds only the proxy's own responses.
++        if status.is_server_error() {
++            response_headers.insert("x-archivebox-proxy-cache", http::HeaderValue::from_static("ERROR"));
++        }
+     }
+
+     builder
+@@ -1048,6 +1053,18 @@
+         let id = self.pending_id.take().unwrap_or_else(next_id);
+         let event_tx = self.event_tx_clone();
+         let response_capture_for_body = response_capture.clone();
++        let method = match &request {
++            Some(CapturedRequest::Buffered(request)) => request.method(),
++            Some(CapturedRequest::Streaming { method, .. }) => method,
++            None => &http::Method::GET,
++        };
++        // Serializers can finish HEAD and bodyless statuses without polling
++        // their body. Carry the same framing into capture's completion check.
++        let body = if proxelar_proto::response_body_is_forbidden(method, status) {
++            body.with_exact_length(0).with_trailer_hint(false)
++        } else {
++            body
++        };
+
+         let body = body::capture(body, response_capture, move || {
+             let Some(request) = request else {

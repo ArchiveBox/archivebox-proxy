@@ -12,7 +12,7 @@ use proxyapi::{BodyFrame, InterceptDecision, ProxyBody, ProxyEvent};
 use proxyapi_models::{HeaderBlock, HeaderField, ProxiedRequest};
 use std::{
     collections::HashMap,
-    io::{Seek, Write},
+    io::Seek,
     net::IpAddr,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -294,17 +294,22 @@ impl Runtime {
                 let owner = (worker, id);
                 let source = if worker { "worker" } else { "visitor" };
                 let method = request.method().as_str();
-                if response
-                    .headers()
-                    .get("x-archivebox-proxy-cache")
-                    .is_some_and(|v| v == b"HIT" || v == b"ERROR")
+                // With disk capture enabled, a complete origin response always
+                // has a file. Routing and replay can also emit completion events.
+                if body_file.is_none()
+                    && (!response.body_metadata().truncated
+                        || response.headers().get("x-archivebox-proxy-cache") == Some(b"HIT"))
                 {
                     self.finish(&key, owner, Outcome::Block(response.status().as_u16()));
                     return Ok(());
                 }
                 let mut outcome = Outcome::Done;
                 let result: Result<()> = async {
-                    if request.body_metadata().truncated || response.body_metadata().truncated {
+                    // Disk capture keeps only a preview in memory. Proxelar hands
+                    // us the file only after the complete response has been flushed.
+                    if request.body_metadata().truncated
+                        || (response.body_metadata().truncated && body_file.is_none())
+                    {
                         if response.body_metadata().truncated
                             && (response.body_metadata().total_seen as u64) < self.args.body_limit
                             && !request.body_metadata().truncated
@@ -319,7 +324,8 @@ impl Runtime {
                             "Capture incomplete or exceeded body limit: {source} {id} {method} {}",
                             request.uri()
                         );
-                    } else if self.args.cache
+                    } else if let Some(file) = body_file
+                        && self.args.cache
                         && self.policy(worker) != "offline"
                         && !self.excluded(&request)
                     {
@@ -328,18 +334,11 @@ impl Runtime {
                         let cache = self.cache.clone();
                         let key = key.clone();
                         let method = method.to_owned();
-                        let body = response.body().clone();
                         // Proxelar already spooled the response on disk. Consume
                         // its descriptor directly instead of serializing the body
                         // through another HTTP client, socket, and Python buffer.
                         let stored = tokio::task::spawn_blocking(move || -> Result<bool> {
-                            let mut file = if let Some(file) = body_file {
-                                file.try_clone()?
-                            } else {
-                                let mut file = tempfile::tempfile_in(&cache.root)?;
-                                file.write_all(&body)?;
-                                file
-                            };
+                            let mut file = file.try_clone()?;
                             file.rewind()?;
                             cache.put(&key, status, &fields, &mut file, &method)
                         })

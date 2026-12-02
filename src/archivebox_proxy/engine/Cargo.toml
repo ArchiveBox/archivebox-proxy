@@ -13,8 +13,8 @@ name = "archivebox-proxy-engine"
 path = "main.rs"
 
 [dependencies]
-proxyapi = { git = "https://github.com/emanuele-em/proxelar", rev = "91bf33d21c6ff6daa984979310e9b54795f70e4c", features = ["http3"] }
-proxyapi_models = { git = "https://github.com/emanuele-em/proxelar", rev = "91bf33d21c6ff6daa984979310e9b54795f70e4c" }
+proxyapi = { git = "https://github.com/emanuele-em/proxelar", rev = "d795306e138cc232e37fab9af7b17ca75cd38299", features = ["http3"] }
+proxyapi_models = { git = "https://github.com/emanuele-em/proxelar", rev = "d795306e138cc232e37fab9af7b17ca75cd38299" }
 tokio = { version = "1", features = ["full"] }
 serde_json = "1"
 clap = { version = "4", features = ["derive", "env"] }
@@ -26,7 +26,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 
 futures-util = "0.3"
-proxelar-proto = { git = "https://github.com/emanuele-em/proxelar", rev = "91bf33d21c6ff6daa984979310e9b54795f70e4c" }
+proxelar-proto = { git = "https://github.com/emanuele-em/proxelar", rev = "d795306e138cc232e37fab9af7b17ca75cd38299" }
 tokio-util = { version = "0.7", features = ["io"] }
 # Runtime hardware detection also uses ARM SHA instructions. The older default
 # ARM software backend made publishing a 203 MB capture CPU-bound.

@@ -194,9 +194,9 @@ async fn run() -> Result<()> {
             upstream_tls: UpstreamTlsConfig::default(),
             intercept: Some(intercept),
             body_capture_limit: Some(usize::try_from(args.body_limit)?),
-            body_capture_directory: Some(args.data.clone()),
             replay_rx: None,
-        });
+        })
+        .with_body_capture_directory(Some(args.data.clone()));
         let shutdown = stop.clone();
         listeners.spawn(async move {
             proxy
