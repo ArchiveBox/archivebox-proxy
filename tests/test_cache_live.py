@@ -68,6 +68,109 @@ def test_shared_cache_keeps_request_headers_and_coalesces_cold_posts(tmp_path):
         proxy.close()
 
 
+def test_cache_filter_selects_which_statuses_to_store_and_reuse(tmp_path):
+    data = tmp_path / "filter"
+    args = (
+        "--worker-policy",
+        "offline",
+        "--cache-key-headers",
+        "*",
+        "--no-record",
+        "--no-replay",
+    )
+    old_url = "https://httpbingo.org/status/403?channel=packages"
+    proxy = Proxy(data, *args)
+
+    def fetch(url, *, worker=False):
+        # curl's exit code verifies the transfer even for an intentional 403.
+        # Inspect the HTTP status and the proxy's HIT header independently.
+        result = subprocess.run(
+            [
+                "curl",
+                "--silent",
+                "--show-error",
+                "--noproxy",
+                "",
+                "--max-time",
+                "30",
+                "--proxy",
+                f"http://127.0.0.1:{proxy.worker if worker else proxy.port}",
+                "--cacert",
+                str(data / "ca/proxelar-ca.pem"),
+                "-o",
+                "/dev/null",
+                "-w",
+                "%{http_code}:%header{x-archivebox-proxy-cache}",
+                url,
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return result.stdout
+
+    try:
+        assert fetch(old_url) == "403:"
+        proxy.wait_stored(old_url)
+        assert fetch(old_url, worker=True) == "403:HIT"
+    finally:
+        proxy.close()
+
+    rules = tmp_path / "rules.json"
+    rules.write_text(
+        json.dumps(
+            {
+                "rules": [
+                    {
+                        "action": "set_request_header",
+                        "url_prefix": "https://httpbingo.org/headers",
+                        "name": "X-Proxelar-Rule",
+                        "value": "from-file",
+                    }
+                ],
+                "cache_filter": "!url:channel=packages | status:2xx | status:3xx",
+            }
+        )
+    )
+    proxy = Proxy(data, *args, "--rules", str(rules))
+    try:
+        # Apply a changed rule to existing rows as well as future downloads.
+        assert fetch(old_url, worker=True) == "504:ERROR"
+        assert fetch(old_url) == "403:"
+        fresh_url = old_url + "&new=1"
+        assert fetch(fresh_url) == "403:"
+        for status, query in [
+            (200, "packages"),
+            (302, "packages"),
+            (403, "permissions"),
+        ]:
+            url = f"https://httpbingo.org/status/{status}?channel={query}"
+            assert fetch(url) == f"{status}:"
+            proxy.wait_stored(url)
+            assert fetch(url, worker=True) == f"{status}:HIT"
+        assert fetch(fresh_url, worker=True) == "504:ERROR"
+        with sqlite3.connect(data / "cache.sqlite3") as db:
+            # Old disallowed rows remain on disk; newly excluded responses never enter it.
+            assert db.execute(
+                "SELECT status FROM responses ORDER BY status"
+            ).fetchall() == [
+                (200,),
+                (302,),
+                (403,),
+                (403,),
+            ]
+        # Verify the upstream routing rule and the same cache identity on both listeners.
+        url = "https://httpbingo.org/headers"
+        _, payload = proxy.fetch(url)
+        assert json.loads(payload)["headers"]["X-Proxelar-Rule"] == ["from-file"]
+        proxy.wait_stored(url)
+        headers, replay = proxy.fetch(url, worker=True)
+        assert b"x-archivebox-proxy-cache: HIT" in headers
+        assert replay == payload
+    finally:
+        proxy.close()
+
+
 def test_cache_exclusion_and_configurable_retention(tmp_path):
     proxy = Proxy(
         tmp_path / "cache",

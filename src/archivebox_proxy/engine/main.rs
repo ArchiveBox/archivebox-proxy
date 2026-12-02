@@ -197,6 +197,10 @@ async fn run() -> Result<()> {
             replay_rx: None,
         })
         .with_body_capture_directory(Some(args.data.clone()));
+        let proxy = match &args.route_rules {
+            Some(rules) => proxy.with_route_rules(Arc::clone(rules)),
+            None => proxy,
+        };
         let shutdown = stop.clone();
         listeners.spawn(async move {
             proxy

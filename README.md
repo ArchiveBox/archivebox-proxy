@@ -90,6 +90,14 @@ archivebox-proxy --http --bind 0.0.0.0 --port 8080 \
 
 Responses are cached regardless of upstream cache directives, including API responses and the signed downloads they reference. `--cache-key-headers '*'` separates responses by request headers, including cookies and authorization. Captures and cached bodies use the `--data` disk; `--cache-gb` controls its size. The optional `--cache-respect-headers` mode is useful when debugging origin cache behavior.
 
+Pass `--rules rules.json` to load [Proxelar routing rules](https://github.com/emanuele-em/proxelar/blob/main/docs/src/guides/rules-and-api.md) on both listeners. The optional `cache_filter` in the same file selects responses to store and reuse, including existing entries. For example, this caches only successful downloads and redirects from PyPI’s package directory and keeps the usual behavior elsewhere.
+
+```json
+{
+  "cache_filter": "!url_prefix:https://files.pythonhosted.org/packages/ | status:2xx | status:3xx"
+}
+```
+
 Export the public CA with `archivebox-proxy --data /mnt/scratch/archivebox-proxy --export-ca > proxy-ca.pem`, copy it to your runners, and add it to their trusted certificates. Configure each job with your proxy's private-network address:
 
 ```bash

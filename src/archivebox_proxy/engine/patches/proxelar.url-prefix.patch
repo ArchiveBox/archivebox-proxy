@@ -1,0 +1,281 @@
+diff --git a/proxyapi/src/filter.rs b/proxyapi/src/filter.rs
+index 9802725..5f4c179 100644
+--- a/proxyapi/src/filter.rs
++++ b/proxyapi/src/filter.rs
+@@ -1,16 +1,18 @@
+ //! Flow filter expression language shared by user interfaces and API clients.
+ //!
+ //! Supported terms include `host:example.com`, `method:POST`, `status:404`, `status:5xx`,
+ //! `type:json`, `body:error`, `header:x-trace`, and mitmproxy-style aliases
+ //! such as `~d`, `~m`, `~s`, `~t`, and `~b`. Combine terms with `&`, `|`,
+ //! `!`, and parentheses. Adjacent terms imply AND.
++//! `url_prefix:https://host/path` matches a literal, case-sensitive prefix of
++//! the absolute request URL, preserving the same prefix semantics as routing rules.
+
+ use std::fmt;
+
+ use proxyapi_models::{
+     CapturedDnsExchange, CapturedTcpStream, CapturedUdpExchange, ProxiedRequest, ProxiedResponse,
+     WsFrame,
+ };
+
+ #[derive(Clone, Debug, Eq, PartialEq)]
+ pub struct FlowFilter {
+@@ -34,20 +36,21 @@ struct Term {
+
+ #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+ enum Field {
+     Any,
+     Time,
+     Proto,
+     Method,
+     Host,
+     Path,
+     Url,
++    UrlPrefix,
+     Status,
+     ContentType,
+     Size,
+     Duration,
+     Body,
+     RequestBody,
+     ResponseBody,
+     Header,
+     RequestHeader,
+     ResponseHeader,
+@@ -152,30 +155,31 @@ impl Expression {
+                 right.validate_http_metadata()
+             }
+             Self::Not(inner) => inner.validate_http_metadata(),
+             Self::MatchAll => Ok(()),
+             Self::Term(Term {
+                 field:
+                     Field::Method
+                     | Field::Host
+                     | Field::Path
+                     | Field::Url
++                    | Field::UrlPrefix
+                     | Field::Status
+                     | Field::ContentType
+                     | Field::Size
+                     | Field::Header
+                     | Field::RequestHeader
+                     | Field::ResponseHeader,
+                 ..
+             }) => Ok(()),
+             Self::Term(term) => Err(FilterParseError::new(format!(
+-                "{:?} cannot be matched from HTTP metadata; use method, host, path, url, status, type, size, header, request_header, or response_header",
++                "{:?} cannot be matched from HTTP metadata; use method, host, path, url, url_prefix, status, type, size, header, request_header, or response_header",
+                 term.field
+             ))),
+         }
+     }
+
+     fn matches(
+         &self,
+         request: &ProxiedRequest,
+         response: Option<&ProxiedResponse>,
+         websocket: bool,
+@@ -271,20 +275,25 @@ impl Term {
+             Field::Time => contains(&format_time(request.time())),
+             Field::Proto => contains(protocol(request, websocket)),
+             Field::Method => contains(if websocket {
+                 "GET"
+             } else {
+                 request.method().as_str()
+             }),
+             Field::Host => contains(request.uri().host().unwrap_or("")),
+             Field::Path => contains(request.uri().path()),
+             Field::Url => contains(&request.uri().to_string()),
++            Field::UrlPrefix => {
++                request.uri().scheme().is_some()
++                    && request.uri().authority().is_some()
++                    && request.uri().to_string().starts_with(&self.needle)
++            }
+             Field::Status => {
+                 response.is_some_and(|response| {
+                     // A class names the hundreds digit, unlike existing text
+                     // terms such as "2", which can also occur in status 502.
+                     // WebSocket status filters retain their text semantics.
+                     if !websocket {
+                         if let [class @ b'1'..=b'5', b'x', b'x'] = self.needle.as_bytes() {
+                             return response.status().as_u16() / 100 == u16::from(*class - b'0');
+                         }
+                     }
+@@ -338,21 +347,21 @@ impl Term {
+             Field::Any => contains(&stream.target) || payload_matches(),
+             Field::Time => contains(&format_time(stream.opened_at)),
+             Field::Proto | Field::ContentType => contains("tcp binary"),
+             Field::Host | Field::Path | Field::Url => contains(&stream.target),
+             Field::Status => contains(if stream.closed { "closed" } else { "live" }),
+             Field::Size => contains(&format_size(
+                 stream.chunks.iter().map(|chunk| chunk.payload.len()).sum(),
+             )),
+             Field::Body | Field::RequestBody | Field::ResponseBody => payload_matches(),
+             Field::Header | Field::RequestHeader | Field::ResponseHeader | Field::Method => false,
+-            Field::Duration => false,
++            Field::Duration | Field::UrlPrefix => false,
+         }
+     }
+
+     fn matches_websocket(
+         &self,
+         request: &ProxiedRequest,
+         response: &ProxiedResponse,
+         frames: &[WsFrame],
+         closed: bool,
+     ) -> bool {
+@@ -390,21 +399,25 @@ impl Term {
+             Field::Host | Field::Path | Field::Url => contains(&name),
+             Field::Status => contains(if !exchange.completed {
+                 "pending"
+             } else if exchange.overridden {
+                 "override"
+             } else {
+                 "upstream"
+             }),
+             Field::Size => contains(&format_size(answers.len())),
+             Field::Body | Field::RequestBody | Field::ResponseBody => contains(&answers),
+-            Field::Header | Field::RequestHeader | Field::ResponseHeader | Field::Duration => false,
++            Field::Header
++            | Field::RequestHeader
++            | Field::ResponseHeader
++            | Field::Duration
++            | Field::UrlPrefix => false,
+         }
+     }
+
+     fn matches_udp(&self, exchange: &CapturedUdpExchange) -> bool {
+         let contains = |value: &str| value.to_ascii_lowercase().contains(&self.needle);
+         match self.field {
+             Field::Any => {
+                 contains(&exchange.target)
+                     || contains(&exchange.client)
+                     || bytes_contain(&exchange.request, &self.needle)
+@@ -422,21 +435,25 @@ impl Term {
+             Field::ContentType => contains("binary"),
+             Field::Size => contains(&format_size(
+                 exchange.request.len() + exchange.response.len(),
+             )),
+             Field::Body => {
+                 bytes_contain(&exchange.request, &self.needle)
+                     || bytes_contain(&exchange.response, &self.needle)
+             }
+             Field::RequestBody => bytes_contain(&exchange.request, &self.needle),
+             Field::ResponseBody => bytes_contain(&exchange.response, &self.needle),
+-            Field::Header | Field::RequestHeader | Field::ResponseHeader | Field::Duration => false,
++            Field::Header
++            | Field::RequestHeader
++            | Field::ResponseHeader
++            | Field::Duration
++            | Field::UrlPrefix => false,
+         }
+     }
+ }
+
+ fn dns_query_type(query_type: u16) -> &'static str {
+     match query_type {
+         1 => "A",
+         2 => "NS",
+         5 => "CNAME",
+         12 => "PTR",
+@@ -601,33 +618,40 @@ impl Parser {
+             Some((name, value)) if parse_field(name).is_some() => {
+                 (parse_field(name).expect("checked above"), value)
+             }
+             _ => (Field::Any, word.as_str()),
+         };
+         if value.is_empty() {
+             return Err(FilterParseError::new("filter term requires a value"));
+         }
+         Ok(Term {
+             field,
+-            needle: value.to_ascii_lowercase(),
++            // A URL path can be case-sensitive. Match the literal prefix just
++            // as RouteRules does instead of normalizing it like text searches.
++            needle: if field == Field::UrlPrefix {
++                value.to_owned()
++            } else {
++                value.to_ascii_lowercase()
++            },
+         })
+     }
+ }
+
+ fn parse_field(name: &str) -> Option<Field> {
+     match name.to_ascii_lowercase().as_str() {
+         "time" => Some(Field::Time),
+         "proto" | "protocol" => Some(Field::Proto),
+         "method" => Some(Field::Method),
+         "host" | "domain" => Some(Field::Host),
+         "path" => Some(Field::Path),
+         "url" | "uri" => Some(Field::Url),
++        "url_prefix" => Some(Field::UrlPrefix),
+         "status" | "status-code" | "status_code" => Some(Field::Status),
+         "type" | "content-type" | "content_type" => Some(Field::ContentType),
+         "size" => Some(Field::Size),
+         "duration" | "time-ms" | "time_ms" => Some(Field::Duration),
+         "body" => Some(Field::Body),
+         "request-body" | "request_body" | "req-body" | "req_body" => Some(Field::RequestBody),
+         "response-body" | "response_body" | "res-body" | "res_body" => Some(Field::ResponseBody),
+         "header" => Some(Field::Header),
+         "request-header" | "request_header" | "req-header" | "req_header" => {
+             Some(Field::RequestHeader)
+@@ -775,20 +799,57 @@ mod tests {
+             "duration:1.5s & size:15b",
+         ] {
+             let parsed = FlowFilter::parse(filter).unwrap();
+             assert!(
+                 parsed.matches(&request, Some(&response), false),
+                 "filter should match: {filter}"
+             );
+         }
+     }
+
++    #[test]
++    fn url_prefix_matches_the_absolute_url_without_lowercasing_paths() {
++        let (base_request, _) = exchange();
++        let prefix = "https://github.com/ArchiveBox/ArchiveBox/releases/";
++        let filter = FlowFilter::parse_http_metadata(&format!("url_prefix:{prefix}")).unwrap();
++        for (url, expected) in [
++            ("https://github.com/ArchiveBox/ArchiveBox/releases/tag/v0.9.0", true),
++            ("https://github.com/archivebox/ArchiveBox/releases/tag/v0.9.0", false),
++            ("https://github.com/ArchiveBox/ArchiveBox/releases-notes/", false),
++            ("https://github.com/Other/ArchiveBox/releases/", false),
++            ("https://news.ycombinator.com/?next=https://github.com/ArchiveBox/ArchiveBox/releases/", false),
++            ("https://github.com.unrelated.test/ArchiveBox/ArchiveBox/releases/", false),
++            ("/ArchiveBox/ArchiveBox/releases/tag/v0.9.0", false),
++        ] {
++            let request = ProxiedRequest::new(
++                Method::GET, url.parse().unwrap(), Version::HTTP_11,
++                base_request.headers().clone(), Bytes::new(), base_request.time(),
++            );
++            assert_eq!(filter.matches(&request, None, false), expected, "{url}");
++        }
++        // RouteRules accepts partial literal prefixes, including a scheme.
++        assert!(FlowFilter::parse_http_metadata("url_prefix:https://")
++            .unwrap()
++            .matches(&base_request, None, false));
++        assert!(!FlowFilter::parse_http_metadata("url_prefix:not-a-url")
++            .unwrap()
++            .matches(&base_request, None, false));
++        for invalid in [
++            "url_prefix:",
++            "url_prefix:\"\"",
++            "url_prefix:\"unterminated",
++            "url_prefix:https:// &",
++        ] {
++            assert!(FlowFilter::parse(invalid).is_err(), "{invalid}");
++        }
++    }
++
+     #[test]
+     fn metadata_filters_reject_unavailable_fields_inside_boolean_expressions() {
+         let (request, response) = exchange();
+         for expression in [
+             "",
+             "method:POST & !(status:4xx | status:5xx)",
+             "host:example.test & path:/items & url:q=one",
+             "header:x-trace & request-header:alpha & response-header:json",
+             "type:json & size:15b",
+         ] {

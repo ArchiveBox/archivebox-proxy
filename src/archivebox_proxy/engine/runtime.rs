@@ -9,7 +9,7 @@ use anyhow::Result;
 use bytes::Bytes;
 use futures_util::StreamExt;
 use proxyapi::{BodyFrame, InterceptDecision, ProxyBody, ProxyEvent};
-use proxyapi_models::{HeaderBlock, HeaderField, ProxiedRequest};
+use proxyapi_models::{BodyMetadata, HeaderBlock, HeaderField, ProxiedRequest, ProxiedResponse};
 use std::{
     collections::HashMap,
     io::Seek,
@@ -77,6 +77,34 @@ impl Runtime {
             .is_some_and(|regex| regex.is_match(&request.uri().to_string()))
     }
 
+    fn cache_matches(
+        &self,
+        request: &ProxiedRequest,
+        status: u16,
+        fields: &[(String, String)],
+        size: u64,
+    ) -> Result<bool> {
+        let Some(filter) = &self.args.cache_filter else {
+            return Ok(true);
+        };
+        // Evaluate the headers a replay would send on both write and read. A
+        // rule change then takes effect for existing rows without purging the
+        // cache or reading their bodies. The parser permits only these fields.
+        let fields = cache::response_headers(fields, size, request.method().as_str(), status);
+        let response = ProxiedResponse::new_with_body_metadata(
+            http::StatusCode::from_u16(status)?,
+            request.version(),
+            header_block(&fields)?,
+            Bytes::new(),
+            BodyMetadata {
+                total_seen: size.try_into()?,
+                truncated: size != 0,
+            },
+            request.time(),
+        );
+        Ok(filter.matches(request, Some(&response), false))
+    }
+
     pub async fn intercept(
         self: Arc<Self>,
         worker: bool,
@@ -106,12 +134,19 @@ impl Runtime {
         self: &Arc<Self>,
         key: &str,
         historical: bool,
-        method: &str,
+        request: &ProxiedRequest,
     ) -> Result<Option<Replay>> {
         let cache = self.cache.clone();
         let key = key.to_owned();
-        let method = method.to_owned();
-        tokio::task::spawn_blocking(move || cache.get(&key, historical, &method)).await?
+        let method = request.method().to_string();
+        let hit =
+            tokio::task::spawn_blocking(move || cache.get(&key, historical, &method)).await??;
+        if let Some(hit) = hit
+            && self.cache_matches(request, hit.status, &hit.headers, hit.size)?
+        {
+            return Ok(Some(hit));
+        }
+        Ok(None)
     }
 
     async fn lookup(
@@ -180,7 +215,7 @@ impl Runtime {
         if self.args.cache
             && policy != "record"
             && let Some(hit) = self
-                .get(&key, matches!(policy, "replay" | "offline"), method)
+                .get(&key, matches!(policy, "replay" | "offline"), request)
                 .await?
         {
             tracing::info!("HIT {source} {id} {method} {uri}");
@@ -192,24 +227,25 @@ impl Runtime {
             if let Some((status, fields, mut file)) =
                 tokio::task::spawn_blocking(move || archive.lookup(&saved_request)).await??
             {
-                let hit = if self.args.cache {
-                    let cache = self.cache.clone();
-                    let key = key.clone();
-                    let method = method.to_owned();
-                    tokio::task::spawn_blocking(move || -> Result<Option<Replay>> {
-                        cache.put(&key, status, &fields, &mut file, &method)?;
-                        cache.get(&key, false, &method)
-                    })
-                    .await??
-                } else {
-                    let size = file.metadata()?.len();
-                    cache::complete_response(status, &fields, size, method).then(|| Replay {
-                        status,
-                        headers: cache::response_headers(&fields, size, method, status),
-                        size,
-                        file,
-                    })
-                };
+                let size = file.metadata()?.len();
+                let hit =
+                    if self.args.cache && self.cache_matches(request, status, &fields, size)? {
+                        let cache = self.cache.clone();
+                        let key = key.clone();
+                        let method = method.to_owned();
+                        tokio::task::spawn_blocking(move || -> Result<Option<Replay>> {
+                            cache.put(&key, status, &fields, &mut file, &method)?;
+                            cache.get(&key, false, &method)
+                        })
+                        .await??
+                    } else {
+                        cache::complete_response(status, &fields, size, method).then(|| Replay {
+                            status,
+                            headers: cache::response_headers(&fields, size, method, status),
+                            size,
+                            file,
+                        })
+                    };
                 if let Some(hit) = hit {
                     tracing::info!("ARCHIVE {source} {id} {method} {uri}");
                     return replay(hit, method);
@@ -250,7 +286,7 @@ impl Runtime {
                 if let Outcome::Block(status) = outcome {
                     return Ok(block(status, "Upstream response incomplete"));
                 }
-                if let Some(hit) = self.get(&key, false, method).await? {
+                if let Some(hit) = self.get(&key, false, request).await? {
                     tracing::info!("HIT {source} {id} {method} {uri}");
                     return replay(hit, method);
                 }
@@ -331,6 +367,14 @@ impl Runtime {
                     {
                         let fields = cache::headers(response.headers());
                         let status = response.status().as_u16();
+                        if !self.cache_matches(
+                            &request,
+                            status,
+                            &fields,
+                            response.body_metadata().total_seen as u64,
+                        )? {
+                            return Ok(());
+                        }
                         let cache = self.cache.clone();
                         let key = key.clone();
                         let method = method.to_owned();

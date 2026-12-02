@@ -1,12 +1,22 @@
 //! Public command line and environment settings shared by both native listeners.
 use anyhow::{Context, Result, bail};
 use clap::{Arg, ArgAction, ArgGroup, Command};
+use proxyapi::{FlowFilter, RouteRules};
+use serde::Deserialize;
 use std::{
     fs,
     io::Write,
     os::unix::fs::PermissionsExt,
     path::{Component, Path, PathBuf},
+    sync::Arc,
 };
+
+#[derive(Default, Deserialize)]
+struct RulesFile {
+    #[serde(flatten)]
+    routes: RouteRules,
+    cache_filter: Option<String>,
+}
 
 #[derive(Debug)]
 pub struct Args {
@@ -32,6 +42,8 @@ pub struct Args {
     pub cache_ttl: u64,
     pub cache_key_headers: String,
     pub cache_exclude: Option<regex::Regex>,
+    pub route_rules: Option<Arc<RouteRules>>,
+    pub cache_filter: Option<FlowFilter>,
     pub hook: Vec<Vec<String>>,
     pub exec: Vec<String>,
     pub archivebox_command: Vec<String>,
@@ -144,6 +156,7 @@ fn help(name: &str) -> &'static str {
             "Comma-separated request headers included in cache keys; '*' matches all end-to-end headers (default: range,accept-encoding,content-type)"
         }
         "cache-exclude" => "Bypass caching for URLs matching this regular expression",
+        "rules" => "Load Proxelar routing rules and an optional cache_filter from a JSON file",
         "worker-bind" => "Capture listener address (default: 127.0.0.1)",
         "worker-port" => "Capture listener port (default: 8082)",
         "worker-proxy" => "Capture proxy URL reachable by hook processes",
@@ -219,6 +232,7 @@ impl Args {
                 Some("range,accept-encoding,content-type".into()),
             ),
             ("cache-exclude", None),
+            ("rules", None),
             ("exec", None),
             ("archivebox-command", Some("[\"archivebox\"]".into())),
             ("engine", None),
@@ -357,6 +371,21 @@ impl Args {
             .map(PathBuf::from);
         let init_ca = matches.get_flag("init-ca");
         let early = install_ca.is_some() || export_ca.is_some() || init_ca;
+        // Deserialize Proxelar's own routing type so new upstream actions pass
+        // through unchanged. The disk cache consumes the sibling filter.
+        let rules = if let Some(path) = value("rules").filter(|_| !early && value("exec").is_none())
+        {
+            let file = fs::File::open(&path).with_context(|| format!("--rules {path}"))?;
+            let rules: RulesFile =
+                serde_json::from_reader(file).with_context(|| format!("--rules {path}"))?;
+            rules
+                .routes
+                .validate()
+                .with_context(|| format!("--rules {path}"))?;
+            rules
+        } else {
+            RulesFile::default()
+        };
         let archivebox_dir = value("archivebox-dir")
             .map(|path| absolute(Path::new(&path)))
             .transpose()?;
@@ -402,6 +431,12 @@ impl Args {
             cache_exclude: value("cache-exclude")
                 .map(|pattern| regex::Regex::new(&pattern))
                 .transpose()?,
+            route_rules: (!rules.routes.rules.is_empty()).then(|| Arc::new(rules.routes)),
+            cache_filter: rules
+                .cache_filter
+                .map(|expression| FlowFilter::parse_http_metadata(&expression))
+                .transpose()
+                .context("--rules cache_filter")?,
             hook,
             exec: value("exec")
                 .map(|command| argv(&command))
