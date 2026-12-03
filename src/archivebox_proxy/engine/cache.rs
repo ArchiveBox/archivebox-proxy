@@ -246,6 +246,26 @@ fn http_date(value: &str) -> Option<f64> {
     })
 }
 
+fn cache_restricted(fields: &[(String, String)]) -> bool {
+    fields.iter().any(|(name, value)| {
+        name.eq_ignore_ascii_case("set-cookie")
+            || name.eq_ignore_ascii_case("vary") && value.split(',').any(|v| v.trim() == "*")
+            || name.eq_ignore_ascii_case("cache-control")
+                && value.split(',').any(|directive| {
+                    matches!(
+                        directive
+                            .split('=')
+                            .next()
+                            .unwrap_or("")
+                            .trim()
+                            .to_ascii_lowercase()
+                            .as_str(),
+                        "no-store" | "no-cache" | "private"
+                    )
+                })
+    })
+}
+
 pub fn expiry(
     fields: &[(String, String)],
     now: f64,
@@ -283,20 +303,9 @@ pub fn expiry(
     if !respect_headers {
         return expires;
     }
-    if cc.split(',').any(|s| {
-        matches!(
-            s.split('=')
-                .next()
-                .unwrap_or("")
-                .trim()
-                .to_ascii_lowercase()
-                .as_str(),
-            "no-store" | "no-cache" | "private"
-        )
-    }) || fields
-        .iter()
-        .any(|(k, v)| k.eq_ignore_ascii_case("vary") && v.split(',').any(|v| v.trim() == "*"))
-    {
+    // Identical anonymous requests can create different sessions. Request
+    // header keys cannot safely share a response that assigns a new cookie.
+    if cache_restricted(fields) {
         return now;
     }
     let shared: Vec<f64> = SHARED
@@ -438,6 +447,11 @@ impl Cache {
         };
         let size = u64::try_from(size).context("Invalid cached body size")?;
         let fields: Vec<(String, String)> = serde_json::from_str(&raw)?;
+        // Restrictions also apply to force-cached rows after an operator enables
+        // respect-headers. Offline/replay may ignore age, never user isolation.
+        if self.respect_headers && cache_restricted(&fields) {
+            return Ok(None);
+        }
         let now = epoch();
         if !historical
             && (expires <= now

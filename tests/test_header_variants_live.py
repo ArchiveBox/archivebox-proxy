@@ -4,9 +4,54 @@ import gzip
 import json
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
+from urllib.parse import urlencode
 
 import pytest
 from test_proxy_live import Proxy
+
+
+@pytest.mark.parametrize(
+    "response_headers",
+    [
+        {
+            "Set-Cookie": "session=new-user; Secure; HttpOnly",
+            "Cache-Control": "public, max-age=86400",
+        },
+        {"Cache-Control": "private, max-age=86400"},
+        {"Cache-Control": "no-store, max-age=86400"},
+    ],
+)
+def test_shared_cache_does_not_reuse_session_or_private_responses(
+    tmp_path, response_headers
+):
+    url = "https://httpbingo.org/response-headers?" + urlencode(response_headers)
+    data = tmp_path / "shared"
+    arguments = ("--cache-key-headers", "*", "--no-record", "--no-replay")
+    # Enabling shared-cache restrictions must also cover rows saved previously
+    # by the force-cache mode, including the offline capture listener.
+    proxy = Proxy(data, *arguments)
+    try:
+        proxy.fetch(url)
+        proxy.wait_stored(url)
+    finally:
+        proxy.close()
+    proxy = Proxy(
+        data, *arguments, "--cache-respect-headers", "--worker-policy", "offline"
+    )
+    try:
+        with pytest.raises(AssertionError, match="returned error: 504"):
+            proxy.fetch(url, worker=True)
+        # A new URL also checks writes: the next online request must reach the
+        # origin instead of distributing one visitor's new session cookie.
+        for _ in range(2):
+            fields, _ = proxy.fetch(url + "&X-Test=shared-cache")
+            assert b"x-archivebox-proxy-cache: HIT" not in fields
+            for name, value in response_headers.items():
+                assert f"{name.lower()}: {value}".encode() in fields.split(b"\r\n")
+        with pytest.raises(AssertionError, match="returned error: 504"):
+            proxy.fetch(url + "&X-Test=shared-cache", worker=True)
+    finally:
+        proxy.close()
 
 
 @pytest.mark.parametrize("respect_headers", [False, True])
@@ -21,17 +66,20 @@ def test_conditional_get_reuses_cached_response_offline(tmp_path, respect_header
         "offline",
         *(["--cache-respect-headers"] if respect_headers else []),
     )
-    url = "https://registry.npmjs.org/@pnpm%2fexe.linux-x64"
+    # npm now issues a Cloudflare cookie, so its response is intentionally
+    # excluded in shared-cache mode. This live endpoint supplies both validators
+    # without assigning a session.
+    url = "https://httpbingo.org/cache"
     headers = {"Accept": "application/json", "Accept-Encoding": "identity"}
     try:
         fields, original = proxy.fetch(url, headers=headers)
-        assert json.loads(original)["name"] == "@pnpm/exe.linux-x64"
+        assert json.loads(original)["url"] == url
         proxy.wait_stored(url)
         response_headers = dict(
             line.split(b": ", 1) for line in fields.split(b"\r\n")[1:]
         )
-        # npm revalidates its own cache while another dependency can be cold.
-        # Both requests must see the same saved registry response offline.
+        # Both conditional requests must select the same saved representation
+        # in force-cache mode, while respect-headers retains their identities.
         for conditional in (
             {"If-None-Match": response_headers[b"etag"].decode()},
             {"If-Modified-Since": response_headers[b"last-modified"].decode()},

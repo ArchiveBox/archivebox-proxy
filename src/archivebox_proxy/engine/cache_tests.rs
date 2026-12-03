@@ -441,7 +441,9 @@ fn completed_capture_and_optional_origin_restrictions_remain_separate() {
     drop(forced);
     let strict = Cache::new(tmp.path(), 50 << 30, DAY, true).unwrap();
     assert!(strict.get("private", false, "GET").unwrap().is_none());
-    assert!(strict.get("private", true, "GET").unwrap().is_some());
+    // Offline mode may reuse expired public data, but must preserve the same
+    // isolation policy when reading entries created before respect-headers.
+    assert!(strict.get("private", true, "GET").unwrap().is_none());
     assert!(
         !strict
             .put(
