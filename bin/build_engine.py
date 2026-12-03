@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build against the pinned Proxelar source plus the checked-in integration patch."""
+"""Build pinned Proxelar with ArchiveBox's error header and embedded TUI."""
 
 import argparse
 import errno
@@ -15,7 +15,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 ENGINE = ROOT / "src/archivebox_proxy/engine"
 TOOLCHAIN = "1.99.1"
-REVISION = "d795306e138cc232e37fab9af7b17ca75cd38299"
+REVISION = "4ffb4502b1da6a8d4e144b954eb764d435b874c0"
 REPOSITORY = "https://github.com/emanuele-em/proxelar"
 
 

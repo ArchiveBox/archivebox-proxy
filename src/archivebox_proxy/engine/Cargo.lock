@@ -1040,7 +1040,7 @@ dependencies = [
  "libc",
  "option-ext",
  "redox_users",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2612,7 +2612,7 @@ dependencies = [
 
 [[package]]
 name = "proxelar"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "axum",
  "bytes",
@@ -2640,7 +2640,7 @@ dependencies = [
 
 [[package]]
 name = "proxelar-proto"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "bytes",
  "futures-core",
@@ -2654,7 +2654,7 @@ dependencies = [
 
 [[package]]
 name = "proxyapi"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -2697,7 +2697,7 @@ dependencies = [
 
 [[package]]
 name = "proxyapi_models"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -4561,7 +4561,7 @@ dependencies = [
  "indexmap",
  "libc",
  "memchr",
- "nix 0.31.4",
+ "nix 0.32.0",
  "typed-path",
  "windows-sys 0.61.2",
  "zeroize",
