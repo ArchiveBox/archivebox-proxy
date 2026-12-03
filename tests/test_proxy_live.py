@@ -17,8 +17,8 @@ def port():
 
 
 class Proxy:
-    def __init__(self, data, *extra, env=None):
-        self.data, self.port, self.worker = data, port(), port()
+    def __init__(self, data, *extra, env=None, listen_port=None):
+        self.data, self.port, self.worker = data, listen_port or port(), port()
         log_path = data.parent / (data.name + ".log")
         self.log_path = log_path
         self.log = log_path.open("ab")

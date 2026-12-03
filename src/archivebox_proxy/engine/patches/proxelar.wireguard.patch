@@ -1,0 +1,44 @@
+--- a/proxyapi/src/proxy/forward.rs
++++ b/proxyapi/src/proxy/forward.rs
+@@ -620,14 +620,39 @@
+             }
+         }
+         StreamProtocol::Tls => {
+-            let server_config = match ca.gen_server_config(&authority).await {
++            // Transparent capture receives a destination IP, while HTTPS clients
++            // verify the DNS name in ClientHello. Read SNI before issuing the
++            // certificate without changing the original connection destination.
++            let handshake = match tokio::time::timeout(
++                PROTOCOL_SNIFF_TIMEOUT,
++                tokio_rustls::LazyConfigAcceptor::new(rustls::server::Acceptor::default(), stream),
++            )
++            .await
++            {
++                Ok(Ok(handshake)) => handshake,
++                Ok(Err(error)) => {
++                    tracing::debug!("Captured TLS ClientHello failed: {error}");
++                    return;
++                }
++                Err(error) => {
++                    tracing::debug!("Captured TLS ClientHello timed out: {error}");
++                    return;
++                }
++            };
++            // IP-address clients can omit SNI; retain their original authority.
++            let certificate_authority = handshake
++                .client_hello()
++                .server_name()
++                .and_then(|host| host.parse::<Authority>().ok())
++                .unwrap_or_else(|| authority.clone());
++            let server_config = match ca.gen_server_config(&certificate_authority).await {
+                 Ok(config) => config,
+                 Err(error) => {
+                     tracing::warn!("Captured-stream certificate generation failed: {error}");
+                     return;
+                 }
+             };
+-            let stream = match TlsAcceptor::from(server_config).accept(stream).await {
++            let stream = match handshake.into_stream(server_config).await {
+                 Ok(stream) => stream,
+                 Err(error) => {
+                     tracing::debug!("Captured TLS handshake failed: {error}");
