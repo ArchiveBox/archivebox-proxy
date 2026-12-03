@@ -110,6 +110,8 @@ curl --cacert proxy-ca.pem https://pypi.org/simple/uv/
 
 Use `--policy record` for a fresh warmup of complete test flows, then `--policy offline` to replay them without upstream requests. The default `auto` policy reuses cached responses and fetches missing ones. `--worker-policy offline` keeps the main listener online and uses port 8082 for offline tests. Check either listener with `curl --noproxy '' --cacert proxy-ca.pem https://archivebox-proxy.localhost/health`.
 
+![Live CI downloads through archivebox-proxy on ugNAS in Proxelar's TUI](assets/screenshots/ci-tui.png)
+
 ## Modes
 
 One command selects how clients connect:
