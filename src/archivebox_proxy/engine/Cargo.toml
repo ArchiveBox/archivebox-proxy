@@ -13,6 +13,7 @@ name = "archivebox-proxy-engine"
 path = "main.rs"
 
 [dependencies]
+proxelar = { git = "https://github.com/emanuele-em/proxelar", rev = "d795306e138cc232e37fab9af7b17ca75cd38299", default-features = false }
 proxyapi = { git = "https://github.com/emanuele-em/proxelar", rev = "d795306e138cc232e37fab9af7b17ca75cd38299", features = ["http3"] }
 proxyapi_models = { git = "https://github.com/emanuele-em/proxelar", rev = "d795306e138cc232e37fab9af7b17ca75cd38299" }
 tokio = { version = "1", features = ["full"] }

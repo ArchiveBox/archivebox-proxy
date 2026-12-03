@@ -9,11 +9,12 @@ use archivebox_proxy_engine::{
     trust,
 };
 use proxyapi::{
-    DnsConfig, InterceptConfig, Proxy, ProxyConfig, ProxyMode, UpstreamTlsConfig, WireGuardConfig,
+    DnsConfig, InterceptConfig, InterceptDecision, Proxy, ProxyConfig, ProxyMode,
+    UpstreamTlsConfig, WireGuardConfig,
 };
 use std::{
     fs::{self, File, OpenOptions},
-    io::{self, Write},
+    io::{self, IsTerminal, Write},
     os::unix::fs::PermissionsExt,
     path::PathBuf,
     sync::Arc,
@@ -79,6 +80,11 @@ async fn run() -> Result<()> {
             .exec()
             .into());
     }
+    let tui = args.interface == "tui";
+    anyhow::ensure!(
+        !tui || (io::stdin().is_terminal() && io::stdout().is_terminal()),
+        "--interface tui requires an interactive terminal"
+    );
     fs::create_dir_all(&args.data)?;
     fs::set_permissions(&args.data, fs::Permissions::from_mode(0o700))?;
     // A bounded logging worker keeps filesystem writes off network tasks. It
@@ -103,7 +109,9 @@ async fn run() -> Result<()> {
                 .with_ansi(false)
                 .with_target(false)
                 .with_writer(std::io::stderr)
-                .with_filter(if args.verbose {
+                .with_filter(if tui {
+                    tracing_subscriber::filter::LevelFilter::OFF
+                } else if args.verbose {
                     tracing_subscriber::filter::LevelFilter::INFO
                 } else {
                     tracing_subscriber::filter::LevelFilter::WARN
@@ -167,12 +175,37 @@ async fn run() -> Result<()> {
     ));
     let mut listeners = JoinSet::new();
     let mut background = JoinSet::new();
+    let (ui_tx, ui_rx) = mpsc::channel(1024);
+    let interactive = InterceptConfig::new();
+    let (replay_tx, replay_rx) = mpsc::channel(32);
+    let mut replay_rx = Some(replay_rx);
     let log_start = fs::metadata(args.data.join("proxy.log"))?.len();
     for worker in [true, false] {
         let (events_tx, events_rx) = mpsc::channel(4096);
         let state = runtime.clone();
+        let interactive = interactive.clone();
+        let ui_events = ui_tx.clone();
         let intercept = InterceptConfig::with_handler(move |id, request| {
-            state.clone().intercept(worker, id, request)
+            let state = state.clone();
+            let interactive = interactive.clone();
+            let ui_events = ui_events.clone();
+            async move {
+                // Interactive inspection precedes cache lookup. Toggling the
+                // TUI interceptor must never disable the native cache handler.
+                if tui && interactive.is_enabled() {
+                    match interactive.intercept(id, request.clone(), &ui_events).await {
+                        Ok(InterceptDecision::Forward) => {}
+                        Ok(decision) => return decision,
+                        Err(()) => {
+                            return InterceptDecision::Block {
+                                status: 504,
+                                body: bytes::Bytes::new(),
+                            };
+                        }
+                    }
+                }
+                state.intercept(worker, id, request).await
+            }
         });
         let mode = if worker {
             ProxyMode::Forward
@@ -194,7 +227,11 @@ async fn run() -> Result<()> {
             upstream_tls: UpstreamTlsConfig::default(),
             intercept: Some(intercept),
             body_capture_limit: Some(usize::try_from(args.body_limit)?),
-            replay_rx: None,
+            replay_rx: if tui && !worker {
+                replay_rx.take()
+            } else {
+                None
+            },
         })
         .with_body_capture_directory(Some(args.data.clone()));
         let proxy = match &args.route_rules {
@@ -208,7 +245,11 @@ async fn run() -> Result<()> {
                 .await
                 .map_err(anyhow::Error::from)
         });
-        background.spawn(runtime.clone().events(worker, events_rx));
+        background.spawn(
+            runtime
+                .clone()
+                .events(worker, events_rx, tui.then(|| ui_tx.clone())),
+        );
     }
     // Observe bound listeners before reporting readiness. Binding errors from
     // either transport are propagated instead of accepting a stale CA as proof.
@@ -275,13 +316,32 @@ async fn run() -> Result<()> {
         args.worker_proxy,
         ca_dir.join("proxelar-ca.pem").display()
     );
-    cli::startup(&args, &args.worker_proxy, &ca_dir);
+    if tui {
+        let shutdown = stop.clone();
+        background.spawn(async move {
+            proxelar::interface::tui::run(
+                ui_rx,
+                interactive,
+                replay_tx,
+                None,
+                shutdown,
+                proxelar::theme::Theme::default(),
+            )
+            .await;
+            Ok(())
+        });
+    } else {
+        cli::startup(&args, &args.worker_proxy, &ca_dir);
+    }
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let result = tokio::select! {
         _=tokio::signal::ctrl_c()=>Ok(()),
         _=terminate.recv()=>Ok(()),
         ended=listeners.join_next()=>Err(anyhow::anyhow!("Proxy listener stopped: {ended:?}")),
-        ended=background.join_next()=>Err(anyhow::anyhow!("Proxy task stopped: {ended:?}")),
+        ended=background.join_next()=> match ended {
+            Some(Ok(Ok(()))) if tui => Ok(()),
+            other => Err(anyhow::anyhow!("Proxy task stopped: {other:?}")),
+        },
     };
     // Hooks keep their worker proxy until their process groups have exited.
     // Then listeners close and completed captures drain from their native queues.

@@ -35,6 +35,8 @@ Already using a Python environment? Install with `uv pip install archivebox-prox
 
 Look for **ArchiveBox Proxy is ready**, then [connect your browser](#configuring-an-https-client).
 
+Add `--interface tui` to inspect traffic in Proxelar's interactive terminal interface.
+
 **Archive pages as you browse:** [install ArchiveBox and initialize a collection](https://github.com/ArchiveBox/ArchiveBox#quickstart), then select it:
 
 ```bash

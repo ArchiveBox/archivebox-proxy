@@ -3,18 +3,120 @@
 import itertools
 import json
 import os
+import pty
+import select
+import shlex
 import shutil
 import sqlite3
 import subprocess
+import sys
+import termios
 import time
 from pathlib import Path
 
 import pytest
-from test_proxy_live import ROOT, Proxy
+from test_proxy_live import ROOT, Proxy, port
 
 FIXTURES = Path(__file__).parent / "fixtures"
 URL = "https://news.ycombinator.com/y18.svg"
 NAVIGATION = {"Sec-Fetch-Mode": "navigate", "Sec-Fetch-Dest": "document"}
+
+
+def test_tui_interception_preserves_cache_and_restores_terminal(tmp_path):
+    listener, worker = port(), port()
+    data = tmp_path / "proxy"
+    command = [
+        "uv",
+        "run",
+        "archivebox-proxy",
+        "--interface",
+        "tui",
+        "--data",
+        str(data),
+        "--port",
+        str(listener),
+        "--worker-port",
+        str(worker),
+        "--no-record",
+        "--no-replay",
+    ]
+    # script creates a real controlling terminal without forking the threaded
+    # pytest interpreter, which can deadlock process startup on macOS.
+    terminal, slave = pty.openpty()
+    termios.tcsetwinsize(terminal, (32, 160))
+    script = (
+        ["script", "-q", "/dev/null", *command]
+        if sys.platform == "darwin"
+        else ["script", "-q", "-e", "-c", shlex.join(command), "/dev/null"]
+    )
+    process = subprocess.Popen(
+        script,
+        cwd=ROOT,
+        env={**os.environ, "TERM": "xterm-256color"},
+        stdin=slave,
+        stdout=slave,
+        stderr=slave,
+    )
+    os.close(slave)
+    captured = bytearray()
+    request = None
+
+    def screen_contains(text):
+        deadline = time.monotonic() + 15
+        while text not in captured and time.monotonic() < deadline:
+            if select.select([terminal], [], [], 0.1)[0]:
+                captured.extend(os.read(terminal, 65536))
+        assert text in captured, captured.decode(errors="replace")
+
+    try:
+        screen_contains(b"Proxelar")
+        os.write(terminal, b"i")
+        screen_contains(b"INTERCEPT")
+        curl = [
+            "curl",
+            "--fail",
+            "--silent",
+            "--show-error",
+            "--max-time",
+            "20",
+            "--noproxy",
+            "",
+            "--proxy",
+            f"http://127.0.0.1:{listener}",
+            "--cacert",
+            str(data / "ca/proxelar-ca.pem"),
+            URL,
+        ]
+        request = subprocess.Popen(curl, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        screen_contains(b"news.ycombinator.com")
+        assert request.poll() is None
+        os.write(terminal, b"fi")
+        body, errors = request.communicate(timeout=20)
+        assert request.returncode == 0, errors
+        assert b"<svg" in body
+        deadline = time.monotonic() + 10
+        while (
+            "STORED" not in (data / "proxy.log").read_text()
+            and time.monotonic() < deadline
+        ):
+            time.sleep(0.05)
+        replay = subprocess.run(
+            [*curl, "--include"], capture_output=True, timeout=20, check=False
+        )
+        assert replay.returncode == 0, replay.stderr
+        assert b"x-archivebox-proxy-cache: HIT" in replay.stdout
+        assert replay.stdout.endswith(body)
+        os.write(terminal, b"q")
+        screen_contains(b"\x1b[?1049l")
+        assert process.wait(timeout=10) == 0
+    finally:
+        if request is not None and request.poll() is None:
+            request.kill()
+            request.communicate()
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=5)
+        os.close(terminal)
 
 
 def test_cli_runs_one_native_process_without_python_controller(tmp_path):

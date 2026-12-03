@@ -440,6 +440,7 @@ impl Runtime {
         self: Arc<Self>,
         worker: bool,
         mut events: mpsc::Receiver<ProxyEvent>,
+        ui_events: Option<mpsc::Sender<ProxyEvent>>,
     ) -> Result<()> {
         let mut jobs = JoinSet::new();
         loop {
@@ -448,6 +449,16 @@ impl Runtime {
                 Some(done)=jobs.join_next(),if !jobs.is_empty()=>{ report(done); },
                 event=events.recv()=>{
                     let Some(event)=event else{break;};
+                    if let Some(ui_events) = &ui_events {
+                        // Inspection must not delay cache writes or retain open
+                        // spool files. Proxelar's UI displays body metadata and
+                        // bounded previews, never the complete disk capture.
+                        let mut display = event.clone();
+                        if let ProxyEvent::RequestComplete { body_file, .. } = &mut display {
+                            *body_file = None;
+                        }
+                        let _ = ui_events.try_send(display);
+                    }
                     if jobs.len()>=128 && let Some(done)=jobs.join_next().await {report(done);}
                     jobs.spawn(self.clone().event(worker,event));
                 }

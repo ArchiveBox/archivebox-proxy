@@ -2,6 +2,7 @@
 """Build against the pinned Proxelar source plus the checked-in integration patch."""
 
 import argparse
+import errno
 import hashlib
 import os
 import shutil
@@ -49,8 +50,14 @@ def source():
             subprocess.run(["git", "apply", str(patch)], cwd=extracted, check=True)
         try:
             extracted.rename(destination)
-        except FileExistsError:
-            pass  # Another build finished preparing the identical source tree.
+        except OSError as error:
+            # Concurrent preparation reports EEXIST on Linux and ENOTEMPTY on
+            # macOS when the identical, complete source tree already won.
+            if (
+                error.errno not in (errno.EEXIST, errno.ENOTEMPTY)
+                or not destination.is_dir()
+            ):
+                raise
     return destination
 
 
@@ -108,10 +115,10 @@ def main():
         return
     directory = source()
     command = [cargo, "clippy" if args.clippy else "test" if args.test else "build"]
-    for package in ("proxyapi", "proxyapi_models", "proxelar-proto"):
+    for package in ("proxyapi", "proxyapi_models", "proxelar-proto", "proxelar"):
         command += [
             "--config",
-            f'patch."{REPOSITORY}".{package}.path="{directory / package}"',
+            f'patch."{REPOSITORY}".{package}.path="{directory / ("proxelar-cli" if package == "proxelar" else package)}"',
         ]
     if args.locked:
         command.append("--locked")

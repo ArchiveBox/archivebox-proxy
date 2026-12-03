@@ -20,6 +20,7 @@ struct RulesFile {
 
 #[derive(Debug)]
 pub struct Args {
+    pub interface: String,
     pub mode: String,
     pub bind: String,
     pub port: u16,
@@ -162,6 +163,7 @@ fn help(name: &str) -> &'static str {
         "worker-proxy" => "Capture proxy URL reachable by hook processes",
         "body-limit" => "Maximum captured response size (default: 64 MiB)",
         "verbose" => "Show request and connection logs",
+        "interface" => "Display traffic using terminal or tui (default: terminal)",
         "exec" => "Run a command using the capture proxy and trusted certificates.",
         _ => "",
     }
@@ -213,6 +215,7 @@ impl Args {
         // Defaults are applied after Clap resolves CLI overrides. In particular,
         // --no-record must override even an invalid PROXY_RECORD value.
         let defaults: Vec<(&str, Option<String>)> = [
+            ("interface", Some("terminal".into())),
             ("mode", Some("forward".into())),
             ("bind", Some("127.0.0.1".into())),
             ("port", Some("8080".into())),
@@ -407,6 +410,7 @@ impl Args {
             Vec::new()
         };
         let mut args = Self {
+            interface: required("interface")?,
             mode,
             bind: required("bind")?,
             port: required("port")?.parse()?,
@@ -458,6 +462,10 @@ impl Args {
         if early {
             return Ok(args);
         }
+        anyhow::ensure!(
+            ["terminal", "tui"].contains(&args.interface.as_str()),
+            "--interface must be terminal or tui"
+        );
         if !["forward", "socks5", "wireguard", "dns", "reverse", "udp"]
             .contains(&args.mode.as_str())
         {

@@ -1,0 +1,179 @@
+--- /dev/null
++++ b/proxelar-cli/src/lib.rs
+@@ -0,0 +1,7 @@
++//! Reuse Proxelar's interfaces with an embedded proxy's native event stream.
++#![forbid(unsafe_code)]
++
++pub mod browser;
++pub mod interface;
++pub mod theme;
++pub mod wireguard_setup;
+--- a/proxelar-cli/src/wireguard_setup.rs
++++ b/proxelar-cli/src/wireguard_setup.rs
+@@ -10,7 +10,7 @@
+ const QUIET_ZONE: usize = 4;
+ 
+ #[derive(Clone)]
+-pub(crate) struct WireGuardSetup {
++pub struct WireGuardSetup {
+     profile_name: String,
+     config_path: PathBuf,
+     terminal_lines: Vec<String>,
+@@ -18,7 +18,7 @@
+ }
+ 
+ impl WireGuardSetup {
+-    pub(crate) fn from_config(config_path: &Path) -> io::Result<Self> {
++    pub fn from_config(config_path: &Path) -> io::Result<Self> {
+         let config = std::fs::read(config_path)?;
+         let profile_name = config_path
+             .file_stem()
+@@ -28,7 +28,7 @@
+         Self::from_bytes(profile_name, config_path.to_owned(), &config)
+     }
+ 
+-    pub(crate) fn from_bytes(
++    pub fn from_bytes(
+         profile_name: String,
+         config_path: PathBuf,
+         config: &[u8],
+@@ -57,19 +57,19 @@
+         })
+     }
+ 
+-    pub(crate) fn profile_name(&self) -> &str {
++    pub fn profile_name(&self) -> &str {
+         &self.profile_name
+     }
+ 
+-    pub(crate) fn config_path(&self) -> &Path {
++    pub fn config_path(&self) -> &Path {
+         &self.config_path
+     }
+ 
+-    pub(crate) fn terminal_lines(&self) -> &[String] {
++    pub fn terminal_lines(&self) -> &[String] {
+         &self.terminal_lines
+     }
+ 
+-    pub(crate) fn svg(&self) -> &str {
++    pub fn svg(&self) -> &str {
+         &self.svg
+     }
+ }
+--- a/proxyapi/src/intercept.rs
++++ b/proxyapi/src/intercept.rs
+@@ -86,7 +86,10 @@
+         })
+     }
+ 
+-    pub(crate) async fn intercept(
++    /// Apply this interceptor to a request, publishing interactive decisions to
++    /// the supplied event channel. Embedders can run interactive inspection
++    /// before their own cache policy without disabling that policy on UI toggles.
++    pub async fn intercept(
+         &self,
+         id: u64,
+         request: ProxiedRequest,
+--- a/proxelar-cli/src/interface/tui/ui.rs
++++ b/proxelar-cli/src/interface/tui/ui.rs
+@@ -103,7 +103,8 @@
+                 let uri = request.uri();
+                 let host = uri.host().unwrap_or("-");
+                 let path = path_and_query(uri);
+-                let body_len = response.body().len();
++                // Disk captures keep an empty preview; show bytes observed on the wire.
++                let body_len = response.body_metadata().total_seen;
+                 let size = format_size(body_len);
+                 let time_str = format_time(request.time());
+                 let proto = proto_from_uri(uri, false);
+--- a/proxelar-cli/src/interface/terminal.rs
++++ b/proxelar-cli/src/interface/terminal.rs
+@@ -74,6 +74,7 @@
+             id,
+             request,
+             response,
++            ..
+         } => {
+             let now = jiff::ZonedDateTime::now().strftime("%H:%M:%S");
+             let method = request.method().as_str();
+@@ -199,6 +200,8 @@
+         ));
+ 
+         match render_event(&ProxyEvent::RequestComplete {
++            body_file: None,
++            cancelled: false,
+             id: 7,
+             request: request.clone(),
+             response: response.clone(),
+@@ -292,6 +295,8 @@
+         ));
+ 
+         tx.send(ProxyEvent::RequestComplete {
++            body_file: None,
++            cancelled: false,
+             id: 1,
+             request: request.clone(),
+             response,
+--- a/proxelar-cli/src/interface/tui/state.rs
++++ b/proxelar-cli/src/interface/tui/state.rs
+@@ -331,6 +331,7 @@
+                 id,
+                 request,
+                 response,
++                ..
+             } => {
+                 // Promote Pending → Complete in-place so the row doesn't jump.
+                 if let Some(entry) = self
+@@ -705,6 +706,8 @@
+         );
+ 
+         state.add_event(ProxyEvent::RequestComplete {
++            body_file: None,
++            cancelled: false,
+             id: 7,
+             request: request(Method::POST, "http://api.test/done", 1000),
+             response: response(
+--- a/proxelar-cli/src/interface/tui/handler.rs
++++ b/proxelar-cli/src/interface/tui/handler.rs
+@@ -549,6 +549,8 @@
+         let (replay_tx, mut replay_rx) = mpsc::channel(1);
+         let mut state = AppState::new();
+         state.add_event(ProxyEvent::RequestComplete {
++            body_file: None,
++            cancelled: false,
+             id: 1,
+             request: Box::new(request(Bytes::from_static(b"body"))),
+             response: Box::new(ProxiedResponse::new(
+--- a/proxelar-cli/src/interface/web/mod.rs
++++ b/proxelar-cli/src/interface/web/mod.rs
+@@ -141,13 +141,13 @@
+     pending_count: usize,
+ }
+ 
+-pub(crate) struct ServerConfig {
+-    pub(crate) addr: std::net::IpAddr,
+-    pub(crate) port: u16,
+-    pub(crate) token: Option<String>,
+-    pub(crate) open_browser: bool,
+-    pub(crate) wireguard_setup: Option<Arc<WireGuardSetup>>,
+-    pub(crate) browser_proxy: Option<(std::net::SocketAddr, std::path::PathBuf)>,
++pub struct ServerConfig {
++    pub addr: std::net::IpAddr,
++    pub port: u16,
++    pub token: Option<String>,
++    pub open_browser: bool,
++    pub wireguard_setup: Option<Arc<WireGuardSetup>>,
++    pub browser_proxy: Option<(std::net::SocketAddr, std::path::PathBuf)>,
+ }
+ 
+ pub async fn run(
+@@ -1291,6 +1291,8 @@
+         assert_eq!(frame_event["frame"]["truncated"], false);
+ 
+         let complete = ProxyEvent::RequestComplete {
++            body_file: None,
++            cancelled: false,
+             id: 1,
+             request: Box::new(ProxiedRequest::new(
+                 Method::GET,
