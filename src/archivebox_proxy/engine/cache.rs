@@ -93,8 +93,18 @@ fn python_string(value: &str, out: &mut String) {
 
 /// Keep Python's ensure_ascii=True and default separator spaces exactly: changing
 /// the JSON encoding would make every existing persistent cache entry a miss.
-pub fn fingerprint(request: &ProxiedRequest, key_headers: &str) -> String {
+pub fn fingerprint(request: &ProxiedRequest, key_headers: &str, respect_headers: bool) -> String {
     let mut fields = headers(request.headers());
+    if !respect_headers && matches!(request.method().as_str(), "GET" | "HEAD") {
+        // A client's local cache must not select a newer origin response while
+        // cold clients still receive the saved one. Force-cache serves the same
+        // complete representation whether or not the client asks to revalidate.
+        // Keep Range/If-Range and write preconditions in the request identity.
+        fields.retain(|(name, _)| {
+            !name.eq_ignore_ascii_case("if-none-match")
+                && !name.eq_ignore_ascii_case("if-modified-since")
+        });
+    }
     if !fields.iter().any(|(k, _)| k.eq_ignore_ascii_case("host")) {
         fields.push((
             "host".into(),

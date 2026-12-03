@@ -72,7 +72,7 @@ fn python_fingerprint_matches_existing_real_wacz_requests() {
             ("none", ""),
         ] {
             assert_eq!(
-                fingerprint(&request, selected),
+                fingerprint(&request, selected, true),
                 record[field].as_str().unwrap(),
                 "{} {field}",
                 record["capture"]

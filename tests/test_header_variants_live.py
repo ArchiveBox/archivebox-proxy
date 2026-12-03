@@ -9,6 +9,47 @@ import pytest
 from test_proxy_live import Proxy
 
 
+@pytest.mark.parametrize("respect_headers", [False, True])
+def test_conditional_get_reuses_cached_response_offline(tmp_path, respect_headers):
+    proxy = Proxy(
+        tmp_path / "conditional",
+        "--cache-key-headers",
+        "*",
+        "--no-record",
+        "--no-replay",
+        "--worker-policy",
+        "offline",
+        *(["--cache-respect-headers"] if respect_headers else []),
+    )
+    url = "https://registry.npmjs.org/@pnpm%2fexe.linux-x64"
+    headers = {"Accept": "application/json", "Accept-Encoding": "identity"}
+    try:
+        fields, original = proxy.fetch(url, headers=headers)
+        assert json.loads(original)["name"] == "@pnpm/exe.linux-x64"
+        proxy.wait_stored(url)
+        response_headers = dict(
+            line.split(b": ", 1) for line in fields.split(b"\r\n")[1:]
+        )
+        # npm revalidates its own cache while another dependency can be cold.
+        # Both requests must see the same saved registry response offline.
+        for conditional in (
+            {"If-None-Match": response_headers[b"etag"].decode()},
+            {"If-Modified-Since": response_headers[b"last-modified"].decode()},
+        ):
+            if respect_headers:
+                with pytest.raises(AssertionError, match="returned error: 504"):
+                    proxy.fetch(url, worker=True, headers={**headers, **conditional})
+                continue
+            repeated, replayed = proxy.fetch(
+                url, worker=True, headers={**headers, **conditional}
+            )
+            assert b"x-archivebox-proxy-cache: HIT" in repeated
+            assert repeated.split(b"\r\n", 1)[0].split()[1] == b"200"
+            assert replayed == original
+    finally:
+        proxy.close()
+
+
 def test_concurrent_cookie_and_authorization_variants_are_isolated(tmp_path):
     proxy = Proxy(
         tmp_path / "identities",

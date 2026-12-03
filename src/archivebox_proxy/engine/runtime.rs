@@ -121,7 +121,11 @@ impl Runtime {
                 // origin fetch or terminate unrelated connections.
                 tracing::error!(request_id=id, error=%format!("{error:#}"), "Cache lookup failed");
                 self.finish(
-                    &cache::fingerprint(&request, &self.args.cache_key_headers),
+                    &cache::fingerprint(
+                        &request,
+                        &self.args.cache_key_headers,
+                        self.args.cache_respect_headers,
+                    ),
                     (worker, id),
                     Outcome::Block(503),
                 );
@@ -211,7 +215,11 @@ impl Runtime {
                 InterceptDecision::Forward
             });
         }
-        let key = cache::fingerprint(request, &self.args.cache_key_headers);
+        let key = cache::fingerprint(
+            request,
+            &self.args.cache_key_headers,
+            self.args.cache_respect_headers,
+        );
         if self.args.cache
             && policy != "record"
             && let Some(hit) = self
@@ -326,7 +334,11 @@ impl Runtime {
                 body_file,
                 cancelled,
             } => {
-                let key = cache::fingerprint(&request, &self.args.cache_key_headers);
+                let key = cache::fingerprint(
+                    &request,
+                    &self.args.cache_key_headers,
+                    self.args.cache_respect_headers,
+                );
                 let owner = (worker, id);
                 let source = if worker { "worker" } else { "visitor" };
                 let method = request.method().as_str();
