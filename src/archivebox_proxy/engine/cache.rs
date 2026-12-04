@@ -300,38 +300,40 @@ pub fn expiry(
         lifetime = lifetime.max(expires - now);
     }
     let mut expires = now + minimum.max(lifetime);
-    if !respect_headers {
-        return expires;
-    }
-    // Identical anonymous requests can create different sessions. Request
-    // header keys cannot safely share a response that assigns a new cookie.
-    if cache_restricted(fields) {
-        return now;
-    }
-    let shared: Vec<f64> = SHARED
-        .get_or_init(|| Regex::new(r#"(?i)(?:^|[,\s])s-maxage\s*=\s*"?(\d+)"#).unwrap())
-        .captures_iter(&cc)
-        .filter_map(|c| c[1].parse().ok())
-        .collect();
-    let strict = if shared.is_empty() { &ages } else { &shared };
-    if strict.iter().any(|age| *age != strict[0]) {
-        return now;
-    }
-    if let Some(seconds) = strict.first() {
-        let age = hs
-            .get("date")
-            .and_then(|v| http_date(v))
-            .map_or(age, |date| age.max(now - date));
-        expires = now + (seconds - age).max(0.0);
-    } else if hs.contains_key("expires") {
-        expires = now + lifetime.max(0.0);
-    }
-    if let Some(value) = hs.get("x-xet-token-expiration") {
-        if value.is_empty() || value.len() > 12 || !value.bytes().all(|b| b.is_ascii_digit()) {
+    if respect_headers {
+        // Identical anonymous requests can create different sessions. Request
+        // header keys cannot safely share a response that assigns a new cookie.
+        if cache_restricted(fields) {
             return now;
         }
-        expires = expires.min(value.parse::<f64>().unwrap_or(now));
+        let shared: Vec<f64> = SHARED
+            .get_or_init(|| Regex::new(r#"(?i)(?:^|[,\s])s-maxage\s*=\s*"?(\d+)"#).unwrap())
+            .captures_iter(&cc)
+            .filter_map(|c| c[1].parse().ok())
+            .collect();
+        let strict = if shared.is_empty() { &ages } else { &shared };
+        if strict.iter().any(|age| *age != strict[0]) {
+            return now;
+        }
+        if let Some(seconds) = strict.first() {
+            let age = hs
+                .get("date")
+                .and_then(|v| http_date(v))
+                .map_or(age, |date| age.max(now - date));
+            expires = now + (seconds - age).max(0.0);
+        } else if hs.contains_key("expires") {
+            expires = now + lifetime.max(0.0);
+        }
+        if let Some(value) = hs.get("x-xet-token-expiration") {
+            if value.is_empty() || value.len() > 12 || !value.bytes().all(|b| b.is_ascii_digit()) {
+                return now;
+            }
+            expires = expires.min(value.parse::<f64>().unwrap_or(now));
+        }
     }
+    // Cached redirect bodies remain useful offline, but a fresh online client
+    // may not have the signed target cached. Refresh expired credentials so
+    // that client can still download it, independently of Cache-Control.
     if (300..400).contains(&status)
         && let Some(location) = hs.get("location")
     {
@@ -455,7 +457,8 @@ impl Cache {
         let now = epoch();
         if !historical
             && (expires <= now
-                || self.respect_headers && expiry(&fields, now, self.ttl, true, status) <= now)
+                || (self.respect_headers || (300..400).contains(&status))
+                    && expiry(&fields, now, self.ttl, self.respect_headers, status) <= now)
         {
             return Ok(None);
         }

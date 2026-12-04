@@ -361,6 +361,11 @@ def test_cache_policy_for_control_responses_and_expired_credentials(
                 repeated, replayed = proxy.fetch(url, worker=True)
                 assert b"x-archivebox-proxy-cache: HIT" in repeated
                 assert replayed == content
+                if "/redirect-to?" in url:
+                    # New online clients need a usable signed URL even when
+                    # the earlier redirect and download remain saved offline.
+                    refreshed, _ = proxy.fetch(url)
+                    assert b"x-archivebox-proxy-cache: HIT" not in refreshed
                 continue
             deadline = time.monotonic() + 5
             while time.monotonic() < deadline:
