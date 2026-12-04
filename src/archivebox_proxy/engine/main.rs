@@ -319,13 +319,34 @@ async fn run() -> Result<()> {
     if tui {
         let shutdown = stop.clone();
         background.spawn(async move {
-            proxelar::interface::tui::run(
+            proxelar::interface::tui::run_with_config(
                 ui_rx,
                 interactive,
                 replay_tx,
                 None,
                 shutdown,
-                proxelar::theme::Theme::default(),
+                proxelar::interface::tui::TuiConfig {
+                    title: format!("archivebox-proxy v{} · Proxelar", env!("CARGO_PKG_VERSION")),
+                    response_column: Some(proxelar::interface::tui::ResponseColumn {
+                        title: "Source",
+                        width: 24,
+                        value: |response| {
+                            if let Some(source) =
+                                response.headers().get("x-archivebox-proxy-source")
+                            {
+                                String::from_utf8_lossy(source).into_owned()
+                            } else if response.headers().contains_key("x-proxelar-proxy-error")
+                                || response.headers().get("x-archivebox-proxy-cache")
+                                    == Some(b"ERROR")
+                            {
+                                "proxy".into()
+                            } else {
+                                "upstream".into()
+                            }
+                        },
+                    }),
+                    ..Default::default()
+                },
             )
             .await;
             Ok(())

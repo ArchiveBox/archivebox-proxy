@@ -77,6 +77,16 @@ impl Runtime {
             .is_some_and(|regex| regex.is_match(&request.uri().to_string()))
     }
 
+    fn skips_lookup(&self, request: &ProxiedRequest) -> bool {
+        request.method() == "CONNECT"
+            || request
+                .headers()
+                .get("upgrade")
+                .is_some_and(|v| v.eq_ignore_ascii_case(b"websocket"))
+            || request.body_metadata().truncated
+            || self.excluded(request)
+    }
+
     fn cache_matches(
         &self,
         request: &ProxiedRequest,
@@ -232,7 +242,10 @@ impl Runtime {
         ) {
             return Ok(InterceptDecision::Respond {
                 status: 200,
-                headers: header_block(&[("Content-Type".into(), "application/json".into())])?,
+                headers: header_block(&[
+                    ("Content-Type".into(), "application/json".into()),
+                    ("X-ArchiveBox-Proxy-Source".into(), "proxy".into()),
+                ])?,
                 body: Bytes::from_static(b"{\"status\":\"ok\"}\n"),
             });
         }
@@ -263,14 +276,7 @@ impl Runtime {
             })
             .await??;
         }
-        if method == "CONNECT"
-            || request
-                .headers()
-                .get("upgrade")
-                .is_some_and(|v| v.eq_ignore_ascii_case(b"websocket"))
-            || request.body_metadata().truncated
-            || self.excluded(request)
-        {
+        if self.skips_lookup(request) {
             return Ok(if policy == "offline" {
                 block(504, "Archive replay miss")
             } else {
@@ -289,7 +295,7 @@ impl Runtime {
                 .await?
         {
             tracing::info!("HIT {source} {id} {method} {uri}");
-            return replay(hit, method);
+            return replay(hit, method, "disk cache");
         }
         if self.args.replay && policy != "record" {
             let archive = self.archive.clone();
@@ -297,6 +303,11 @@ impl Runtime {
             if let Some((status, fields, mut file)) =
                 tokio::task::spawn_blocking(move || archive.lookup(&saved_request)).await??
             {
+                let replay_source = fields
+                    .iter()
+                    .find(|(name, _)| name.eq_ignore_ascii_case("x-archivebox-proxy-source"))
+                    .map(|(_, value)| value.clone())
+                    .unwrap_or_else(|| "archive".into());
                 let size = file.metadata()?.len();
                 let hit =
                     if self.args.cache && self.cache_matches(request, status, &fields, size)? {
@@ -318,7 +329,7 @@ impl Runtime {
                     };
                 if let Some(hit) = hit {
                     tracing::info!("ARCHIVE {source} {id} {method} {uri}");
-                    return replay(hit, method);
+                    return replay(hit, method, &replay_source);
                 }
             }
         }
@@ -359,7 +370,7 @@ impl Runtime {
                 }
                 if let Some(hit) = self.get(&key, false, request).await? {
                     tracing::info!("HIT {source} {id} {method} {uri}");
-                    return replay(hit, method);
+                    return replay(hit, method, "disk cache");
                 }
                 if outcome != Outcome::Cancelled || cancelled {
                     break;
@@ -532,8 +543,15 @@ impl Runtime {
                         // spool files. Proxelar's UI displays body metadata and
                         // bounded previews, never the complete disk capture.
                         let mut display = event.clone();
-                        if let ProxyEvent::RequestComplete { body_file, .. } = &mut display {
+                        if let ProxyEvent::RequestComplete { request, response, body_file, cancelled, .. } = &mut display {
                             *body_file = None;
+                            let source = self.display_source(worker, request, response, *cancelled);
+                            let mut headers = response.headers().clone();
+                            headers.set("x-archivebox-proxy-source", source.as_bytes())?;
+                            **response = ProxiedResponse::new_with_body_metadata(
+                                response.status(), response.version(), headers,
+                                response.body().clone(), response.body_metadata(), response.time(),
+                            );
                         }
                         let _ = ui_events.try_send(display);
                     }
@@ -554,6 +572,51 @@ impl Runtime {
             report(done);
         }
         Ok(())
+    }
+
+    fn display_source(
+        &self,
+        worker: bool,
+        request: &ProxiedRequest,
+        response: &ProxiedResponse,
+        cancelled: bool,
+    ) -> String {
+        if cancelled {
+            return "cancelled".into();
+        }
+        let source = response
+            .headers()
+            .get("x-archivebox-proxy-source")
+            .unwrap_or(b"upstream");
+        if source == b"proxy"
+            || response.headers().contains_key("x-proxelar-proxy-error")
+            || response.headers().get("x-archivebox-proxy-cache") == Some(b"ERROR")
+        {
+            return "proxy".into();
+        }
+        // A complete upstream response followed every enabled lookup. Reuse
+        // the lookup predicate so bypassed requests never appear as misses.
+        // This is display-only metadata: no additional cache or archive reads.
+        let lookup = self.policy(worker) != "record" && !self.skips_lookup(request);
+        let mut parts = Vec::with_capacity(3);
+        if self.args.cache && lookup {
+            parts.push(if source == b"disk cache" {
+                "disk:hit"
+            } else {
+                "disk:miss"
+            });
+        }
+        if source != b"disk cache" && self.args.replay && lookup {
+            parts.push(match source {
+                b"WACZ" => "wacz:hit",
+                b"responses" => "responses:hit",
+                _ => "wacz:miss",
+            });
+        }
+        if source == b"upstream" {
+            parts.push("🌐");
+        }
+        parts.join(" ")
     }
 
     pub async fn maintenance(self: Arc<Self>) -> Result<()> {
@@ -603,8 +666,10 @@ fn report(done: Result<Result<()>, tokio::task::JoinError>) {
     }
 }
 fn block(status: u16, message: &'static str) -> InterceptDecision {
-    InterceptDecision::Block {
+    InterceptDecision::Respond {
         status,
+        headers: header_block(&[("X-ArchiveBox-Proxy-Source".into(), "proxy".into())])
+            .expect("static response source is a valid header"),
         body: Bytes::from_static(message.as_bytes()),
     }
 }
@@ -620,7 +685,13 @@ fn header_block(fields: &[(String, String)]) -> Result<HeaderBlock> {
     }
     Ok(headers)
 }
-fn replay(mut hit: Replay, method: &str) -> Result<InterceptDecision> {
+fn replay(mut hit: Replay, method: &str, source: &str) -> Result<InterceptDecision> {
+    // A cached archive replay is now served from the disk cache. Replace the
+    // stored origin marker so inspection describes this request's actual path.
+    hit.headers
+        .retain(|(name, _)| !name.eq_ignore_ascii_case("x-archivebox-proxy-source"));
+    hit.headers
+        .push(("X-ArchiveBox-Proxy-Source".into(), source.into()));
     hit.headers
         .retain(|(name, _)| !name.eq_ignore_ascii_case("x-archivebox-proxy-cache"));
     hit.headers

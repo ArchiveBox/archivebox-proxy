@@ -296,9 +296,23 @@ impl Archive {
                 } else {
                     self.warc(&path, &entry, request, uri, &HashSet::new())?
                 };
-                if let Some((status, fields, file)) = result
+                if let Some((status, mut fields, file)) = result
                     && accepts_encoding(accept.as_deref(), &fields)
                 {
+                    // Preserve the archive format before the extracted entity is
+                    // copied into the response cache; later cache hits override it.
+                    fields.retain(|(name, _)| {
+                        !name.eq_ignore_ascii_case("x-archivebox-proxy-source")
+                    });
+                    fields.push((
+                        "X-ArchiveBox-Proxy-Source".into(),
+                        if path.extension().is_some_and(|value| value == "jsonl") {
+                            "responses"
+                        } else {
+                            "WACZ"
+                        }
+                        .into(),
+                    ));
                     let file = if method == "HEAD" {
                         tempfile::tempfile_in(&self.directory)?
                     } else {

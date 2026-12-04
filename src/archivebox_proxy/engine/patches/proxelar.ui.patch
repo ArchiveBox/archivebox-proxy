@@ -1,0 +1,442 @@
+--- a/proxelar-cli/src/interface/tui/mod.rs
++++ b/proxelar-cli/src/interface/tui/mod.rs
+@@ -32,6 +32,30 @@
+     }
+ }
+ 
++/// Presentation settings for applications embedding the existing traffic inspector.
++/// Only visible rows invoke the column formatter; bodies remain in their capture files.
++pub struct TuiConfig {
++    pub title: String,
++    pub theme: Theme,
++    pub response_column: Option<ResponseColumn>,
++}
++
++pub struct ResponseColumn {
++    pub title: &'static str,
++    pub width: u16,
++    pub value: fn(&proxyapi_models::ProxiedResponse) -> String,
++}
++
++impl Default for TuiConfig {
++    fn default() -> Self {
++        Self {
++            title: format!("Proxelar v{}", env!("CARGO_PKG_VERSION")),
++            theme: Theme::default(),
++            response_column: None,
++        }
++    }
++}
++
+ pub async fn run(
+     event_rx: mpsc::Receiver<ProxyEvent>,
+     intercept: Arc<InterceptConfig>,
+@@ -40,13 +64,35 @@
+     cancel: CancellationToken,
+     theme: Theme,
+ ) {
++    run_with_config(
++        event_rx,
++        intercept,
++        replay_tx,
++        wireguard_setup,
++        cancel,
++        TuiConfig {
++            theme,
++            ..TuiConfig::default()
++        },
++    )
++    .await;
++}
++
++pub async fn run_with_config(
++    event_rx: mpsc::Receiver<ProxyEvent>,
++    intercept: Arc<InterceptConfig>,
++    replay_tx: mpsc::Sender<ProxiedRequest>,
++    wireguard_setup: Option<Arc<WireGuardSetup>>,
++    cancel: CancellationToken,
++    config: TuiConfig,
++) {
+     if let Err(e) = run_inner(
+         event_rx,
+         intercept,
+         replay_tx,
+         wireguard_setup,
+         cancel,
+-        theme,
++        config,
+     )
+     .await
+     {
+@@ -60,7 +106,7 @@
+     replay_tx: mpsc::Sender<ProxiedRequest>,
+     wireguard_setup: Option<Arc<WireGuardSetup>>,
+     cancel: CancellationToken,
+-    theme: Theme,
++    config: TuiConfig,
+ ) -> Result<(), Box<dyn std::error::Error>> {
+     enable_raw_mode()?;
+     let _guard = RawModeGuard;
+@@ -72,7 +118,9 @@
+     let mut terminal = Terminal::new(backend)?;
+ 
+     let mut state = AppState::new();
+-    state.theme = theme;
++    state.theme = config.theme;
++    state.title = config.title;
++    state.response_column = config.response_column;
+     let mut terminal_events = EventStream::new();
+     let mut render_interval = tokio::time::interval(tokio::time::Duration::from_millis(50));
+     render_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+--- a/proxelar-cli/src/interface/tui/state.rs
++++ b/proxelar-cli/src/interface/tui/state.rs
+@@ -269,6 +269,8 @@
+     /// When true, `detail_scroll` auto-tracks the latest WS frame (tail -f behaviour).
+     pub frames_follow: bool,
+     pub theme: Theme,
++    pub title: String,
++    pub response_column: Option<super::ResponseColumn>,
+ }
+ 
+ pub(crate) fn matches_filter(entry: &FlowEntry, filter: Option<&str>) -> bool {
+@@ -319,6 +321,8 @@
+             detail_scroll: 0,
+             frames_follow: true,
+             theme: Theme::default(),
++            title: super::TuiConfig::default().title,
++            response_column: None,
+         }
+     }
+ 
+--- a/proxelar-cli/src/interface/tui/ui.rs
++++ b/proxelar-cli/src/interface/tui/ui.rs
+@@ -48,10 +48,7 @@
+             .split(f.area())
+     };
+ 
+-    let title = format!(
+-        " Proxelar v{} \u{2500} {req_count} flows ",
+-        env!("CARGO_PKG_VERSION")
+-    );
++    let title = format!(" {} \u{2500} {req_count} flows ", state.title);
+ 
+     // `Table` owns and collects every supplied row. Limit construction to the
+     // current terminal viewport while keeping selection/offset in global
+@@ -74,17 +71,24 @@
+     );
+ 
+     // Request table
+-    let header = Row::new(vec![
+-        Cell::from("Time"),
+-        Cell::from("Proto"),
+-        Cell::from("Method"),
+-        Cell::from("Host"),
+-        Cell::from("Path"),
+-        Cell::from("Status"),
+-        Cell::from("Type"),
+-        Cell::from("Size"),
+-        Cell::from("Duration"),
+-    ])
++    let header = Row::new(
++        state
++            .response_column
++            .as_ref()
++            .map(|column| Cell::from(column.title))
++            .into_iter()
++            .chain(vec![
++                Cell::from("Time"),
++                Cell::from("Proto"),
++                Cell::from("Method"),
++                Cell::from("Host"),
++                Cell::from("Path"),
++                Cell::from("Status"),
++                Cell::from("Type"),
++                Cell::from("Size"),
++                Cell::from("Duration"),
++            ]),
++    )
+     .style(
+         Style::default()
+             .fg(state.theme.table_header.0)
+@@ -94,25 +98,34 @@
+     let theme = &state.theme;
+     let rows: Vec<Row> = filtered[visible_range.clone()]
+         .iter()
+-        .map(|(_idx, entry)| match entry {
+-            FlowEntry::Complete {
+-                request, response, ..
+-            } => {
+-                let method = request.method().as_str();
+-                let status = response.status().as_u16();
+-                let uri = request.uri();
+-                let host = uri.host().unwrap_or("-");
+-                let path = path_and_query(uri);
+-                // Disk captures keep an empty preview; show bytes observed on the wire.
+-                let body_len = response.body_metadata().total_seen;
+-                let size = format_size(body_len);
+-                let time_str = format_time(request.time());
+-                let proto = proto_from_uri(uri, false);
+-                let content_type = abbrev_content_type(response.headers());
+-                let dur_ms = response.time() - request.time();
+-                let duration = format_duration(dur_ms);
+-
+-                Row::new(vec![
++        .map(|(_idx, entry)| {
++            let source = state.response_column.as_ref().map(|column| {
++                let value = match entry {
++                    FlowEntry::Complete { response, .. } => (column.value)(response),
++                    FlowEntry::WebSocket { _response, .. } => (column.value)(_response),
++                    _ => "-".into(),
++                };
++                Cell::from(value)
++            });
++            match entry {
++                FlowEntry::Complete {
++                    request, response, ..
++                } => {
++                    let method = request.method().as_str();
++                    let status = response.status().as_u16();
++                    let uri = request.uri();
++                    let host = uri.host().unwrap_or("-");
++                    let path = path_and_query(uri);
++                    // Disk captures keep an empty preview; show bytes observed on the wire.
++                    let body_len = response.body_metadata().total_seen;
++                    let size = format_size(body_len);
++                    let time_str = format_time(request.time());
++                    let proto = proto_from_uri(uri, false);
++                    let content_type = abbrev_content_type(response.headers());
++                    let dur_ms = response.time() - request.time();
++                    let duration = format_duration(dur_ms);
++
++                    Row::new(source.clone().into_iter().chain(vec![
+                     Cell::from(time_str),
+                     Cell::from(proto).style(Style::default().fg(theme.proto_color(proto))),
+                     Cell::from(method).style(Style::default().fg(theme.method_color(method))),
+@@ -123,17 +136,17 @@
+                         .style(Style::default().fg(theme.content_type_color(&content_type))),
+                     Cell::from(size).style(Style::default().fg(theme.size_color(body_len))),
+                     Cell::from(duration).style(Style::default().fg(theme.duration_color(dur_ms))),
+-                ])
+-            }
+-            FlowEntry::Pending { request, .. } => {
+-                let method = request.method().as_str();
+-                let uri = request.uri();
+-                let host = uri.host().unwrap_or("-");
+-                let path = path_and_query(uri);
+-                let time_str = format_time(request.time());
+-                let proto = proto_from_uri(uri, false);
+-
+-                Row::new(vec![
++                ]))
++                }
++                FlowEntry::Pending { request, .. } => {
++                    let method = request.method().as_str();
++                    let uri = request.uri();
++                    let host = uri.host().unwrap_or("-");
++                    let path = path_and_query(uri);
++                    let time_str = format_time(request.time());
++                    let proto = proto_from_uri(uri, false);
++
++                    Row::new(source.clone().into_iter().chain(vec![
+                     Cell::from(time_str).style(Style::default().fg(theme.row_pending.0)),
+                     Cell::from(proto).style(Style::default().fg(theme.row_pending.0)),
+                     Cell::from(method).style(
+@@ -148,39 +161,39 @@
+                     Cell::from("-").style(Style::default().fg(theme.row_pending.0)),
+                     Cell::from("-").style(Style::default().fg(theme.row_pending.0)),
+                     Cell::from("-").style(Style::default().fg(theme.row_pending.0)),
+-                ])
+-            }
+-            FlowEntry::Error { message } => Row::new(vec![
+-                Cell::from("-"),
+-                Cell::from("-"),
+-                Cell::from("ERR").style(Style::default().fg(theme.row_error.0)),
+-                Cell::from(message.as_str()),
+-                Cell::from("-"),
+-                Cell::from("-"),
+-                Cell::from("-"),
+-                Cell::from("-"),
+-                Cell::from("-"),
+-            ]),
+-            FlowEntry::WebSocket {
+-                request,
+-                _response: ws_response,
+-                frames,
+-                closed,
+-                ..
+-            } => {
+-                let uri = request.uri();
+-                let host = uri.host().unwrap_or("-");
+-                let path = path_and_query(uri);
+-                let time_str = format_time(request.time());
+-                let proto = proto_from_uri(uri, true);
+-                let status = ws_response.status().as_u16();
+-                let content_type = abbrev_content_type(ws_response.headers());
+-                let ws_suffix = if *closed { "\u{2713}" } else { "\u{21c4}" };
+-                let frame_str = format!("{}fr{ws_suffix}", frames.len());
+-                let dur_ms = ws_response.time() - request.time();
+-                let duration = format_duration(dur_ms);
+-
+-                Row::new(vec![
++                ]))
++                }
++                FlowEntry::Error { message } => Row::new(source.clone().into_iter().chain(vec![
++                    Cell::from("-"),
++                    Cell::from("-"),
++                    Cell::from("ERR").style(Style::default().fg(theme.row_error.0)),
++                    Cell::from(message.as_str()),
++                    Cell::from("-"),
++                    Cell::from("-"),
++                    Cell::from("-"),
++                    Cell::from("-"),
++                    Cell::from("-"),
++                ])),
++                FlowEntry::WebSocket {
++                    request,
++                    _response: ws_response,
++                    frames,
++                    closed,
++                    ..
++                } => {
++                    let uri = request.uri();
++                    let host = uri.host().unwrap_or("-");
++                    let path = path_and_query(uri);
++                    let time_str = format_time(request.time());
++                    let proto = proto_from_uri(uri, true);
++                    let status = ws_response.status().as_u16();
++                    let content_type = abbrev_content_type(ws_response.headers());
++                    let ws_suffix = if *closed { "\u{2713}" } else { "\u{21c4}" };
++                    let frame_str = format!("{}fr{ws_suffix}", frames.len());
++                    let dur_ms = ws_response.time() - request.time();
++                    let duration = format_duration(dur_ms);
++
++                    Row::new(source.clone().into_iter().chain(vec![
+                     Cell::from(time_str),
+                     Cell::from(proto).style(Style::default().fg(theme.proto_color(proto))),
+                     Cell::from("GET").style(Style::default().fg(theme.method_color("GET"))),
+@@ -191,16 +204,16 @@
+                         .style(Style::default().fg(theme.content_type_color(&content_type))),
+                     Cell::from(frame_str).style(Style::default().fg(theme.ws_frame_count.0)),
+                     Cell::from(duration).style(Style::default().fg(theme.duration_color(dur_ms))),
+-                ])
+-            }
+-            FlowEntry::Tcp { stream } => {
+-                let size = stream
+-                    .chunks
+-                    .iter()
+-                    .map(|chunk| chunk.payload.len())
+-                    .sum::<usize>();
+-                let status = if stream.closed { "closed" } else { "live" };
+-                Row::new(vec![
++                ]))
++                }
++                FlowEntry::Tcp { stream } => {
++                    let size = stream
++                        .chunks
++                        .iter()
++                        .map(|chunk| chunk.payload.len())
++                        .sum::<usize>();
++                    let status = if stream.closed { "closed" } else { "live" };
++                    Row::new(source.clone().into_iter().chain(vec![
+                     Cell::from(format_time(stream.opened_at)),
+                     Cell::from("TCP").style(Style::default().fg(theme.proto_color("TCP"))),
+                     Cell::from("STREAM").style(Style::default().fg(theme.tcp_stream_label.0)),
+@@ -215,17 +228,17 @@
+                     Cell::from(format_size(size))
+                         .style(Style::default().fg(theme.size_color(size))),
+                     Cell::from(format!("{}ch", stream.chunks.len())),
+-                ])
+-            }
+-            FlowEntry::Dns { exchange } => {
+-                let status = if !exchange.completed {
+-                    "pending"
+-                } else if exchange.overridden {
+-                    "override"
+-                } else {
+-                    "upstream"
+-                };
+-                Row::new(vec![
++                ]))
++                }
++                FlowEntry::Dns { exchange } => {
++                    let status = if !exchange.completed {
++                        "pending"
++                    } else if exchange.overridden {
++                        "override"
++                    } else {
++                        "upstream"
++                    };
++                    Row::new(source.clone().into_iter().chain(vec![
+                     Cell::from(format_time(exchange.time)),
+                     Cell::from("DNS").style(Style::default().fg(theme.proto_color("DNS"))),
+                     Cell::from(dns_query_type(exchange.query_type))
+@@ -240,16 +253,16 @@
+                     Cell::from("dns"),
+                     Cell::from(format!("{}ans", exchange.answers.len())),
+                     Cell::from("-"),
+-                ])
+-            }
+-            FlowEntry::Udp { exchange } => {
+-                let size = exchange.request.len() + exchange.response.len();
+-                let status = if exchange.response_received {
+-                    "complete"
+-                } else {
+-                    "no-resp"
+-                };
+-                Row::new(vec![
++                ]))
++                }
++                FlowEntry::Udp { exchange } => {
++                    let size = exchange.request.len() + exchange.response.len();
++                    let status = if exchange.response_received {
++                        "complete"
++                    } else {
++                        "no-resp"
++                    };
++                    Row::new(source.clone().into_iter().chain(vec![
+                     Cell::from(format_time(exchange.time)),
+                     Cell::from("UDP").style(Style::default().fg(theme.proto_color("UDP"))),
+                     Cell::from("DGRAM").style(Style::default().fg(theme.udp_dgram_label.0)),
+@@ -264,24 +277,30 @@
+                     Cell::from(format_size(size))
+                         .style(Style::default().fg(theme.size_color(size))),
+                     Cell::from("-"),
+-                ])
++                ]))
++                }
+             }
+         })
+         .collect();
+ 
+     let table = Table::new(
+         rows,
+-        [
+-            Constraint::Length(8),
+-            Constraint::Length(5),
+-            Constraint::Length(7),
+-            Constraint::Percentage(18),
+-            Constraint::Percentage(30),
+-            Constraint::Length(6),
+-            Constraint::Percentage(18),
+-            Constraint::Length(7),
+-            Constraint::Length(8),
+-        ],
++        state
++            .response_column
++            .as_ref()
++            .map(|column| Constraint::Length(column.width))
++            .into_iter()
++            .chain([
++                Constraint::Length(8),
++                Constraint::Length(5),
++                Constraint::Length(7),
++                Constraint::Percentage(18),
++                Constraint::Percentage(30),
++                Constraint::Length(6),
++                Constraint::Percentage(18),
++                Constraint::Length(7),
++                Constraint::Length(8),
++            ]),
+     )
+     .header(header)
+     .block(Block::default().borders(Borders::ALL).title(title))

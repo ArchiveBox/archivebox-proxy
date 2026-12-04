@@ -22,7 +22,8 @@ URL = "https://news.ycombinator.com/y18.svg"
 NAVIGATION = {"Sec-Fetch-Mode": "navigate", "Sec-Fetch-Dest": "document"}
 
 
-def test_tui_interception_preserves_cache_and_restores_terminal(tmp_path):
+@pytest.mark.parametrize("archive", [None, "responses", "archivewebpage", "empty"])
+def test_tui_interception_preserves_cache_and_restores_terminal(tmp_path, archive):
     listener, worker = port(), port()
     data = tmp_path / "proxy"
     command = [
@@ -38,8 +39,15 @@ def test_tui_interception_preserves_cache_and_restores_terminal(tmp_path):
         "--worker-port",
         str(worker),
         "--no-record",
-        "--no-replay",
     ]
+    if archive == "empty":
+        collection = tmp_path / "collection"
+        collection.mkdir()
+        command += ["--archive", str(collection)]
+    elif archive:
+        command += ["--archive", str(FIXTURES / archive), "--policy", "offline"]
+    else:
+        command += ["--no-replay"]
     # script creates a real controlling terminal without forking the threaded
     # pytest interpreter, which can deadlock process startup on macOS.
     terminal, slave = pty.openpty()
@@ -69,7 +77,8 @@ def test_tui_interception_preserves_cache_and_restores_terminal(tmp_path):
         assert text in captured, captured.decode(errors="replace")
 
     try:
-        screen_contains(b"Proxelar")
+        screen_contains(b"archivebox-proxy")
+        screen_contains(b"Source")
         os.write(terminal, b"i")
         screen_contains(b"INTERCEPT")
         curl = [
@@ -94,9 +103,18 @@ def test_tui_interception_preserves_cache_and_restores_terminal(tmp_path):
         body, errors = request.communicate(timeout=20)
         assert request.returncode == 0, errors
         assert b"<svg" in body
+        screen_contains(
+            {
+                None: b"disk:miss",
+                "empty": b"wacz:miss",
+                "responses": b"responses:hit",
+                "archivewebpage": b"wacz:hit",
+            }[archive]
+        )
         deadline = time.monotonic() + 10
         while (
-            "STORED" not in (data / "proxy.log").read_text()
+            archive in (None, "empty")
+            and "STORED" not in (data / "proxy.log").read_text()
             and time.monotonic() < deadline
         ):
             time.sleep(0.05)
@@ -105,7 +123,18 @@ def test_tui_interception_preserves_cache_and_restores_terminal(tmp_path):
         )
         assert replay.returncode == 0, replay.stderr
         assert b"x-archivebox-proxy-cache: HIT" in replay.stdout
+        assert b"x-archivebox-proxy-source: disk cache" in replay.stdout
         assert replay.stdout.endswith(body)
+        screen_contains(b"disk:hit")
+        health = subprocess.run(
+            [*curl[:-1], "--include", "https://archivebox-proxy.localhost/health"],
+            capture_output=True,
+            timeout=20,
+            check=False,
+        )
+        assert health.returncode == 0, health.stderr
+        assert b"x-archivebox-proxy-source: proxy" in health.stdout
+        assert health.stdout.endswith(b'{"status":"ok"}\n')
         os.write(terminal, b"q")
         screen_contains(b"\x1b[?1049l")
         assert process.wait(timeout=10) == 0
