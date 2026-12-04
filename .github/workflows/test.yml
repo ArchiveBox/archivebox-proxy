@@ -26,6 +26,9 @@ jobs:
           version: "0.11.29"
           python-version: "3.13"
           enable-cache: true
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: "26"
       - name: Install native build dependencies
         # These packages come from Ubuntu. Unrelated preinstalled repositories
         # (e.g. Microsoft's returning 403) must not block their index refresh.

@@ -3,6 +3,7 @@
 import base64
 import http.client
 import json
+import os
 import select
 import socket
 import sqlite3
@@ -13,6 +14,58 @@ from pathlib import Path
 
 import pytest
 from test_proxy_live import Proxy
+
+
+def test_concurrent_prefix_reads_do_not_serialize_after_repeated_cancellation(tmp_path):
+    proxy = Proxy(tmp_path / "response-prefix", "--no-record", "--no-replay")
+    try:
+        # setup-uv stops after the matching NDJSON record. None of these clients
+        # promises to finish the response, so repeatedly electing one of them to
+        # fill the cache must not serialize every other client's manifest read.
+        result = subprocess.run(
+            [
+                "node",
+                "--input-type=module",
+                "-e",
+                """
+import assert from 'node:assert/strict';
+const results = await Promise.all(Array.from({length: 40}, async () => {
+    const response = await fetch(
+        'https://httpbingo.org/drip?duration=5&numbytes=1000&delay=0.25',
+        {headers: {'User-Agent': 'archivebox-proxy'}, signal: AbortSignal.timeout(5000)},
+    );
+    assert.equal(response.status, 200);
+    const reader = response.body.getReader();
+    try {
+        const {done, value} = await reader.read();
+        assert.equal(done, false);
+        assert.ok(value.length > 0);
+        assert.ok(value.every(byte => byte === 42));
+        return response.status;
+    } finally {
+        await reader.cancel();
+    }
+}));
+assert.deepEqual(results, Array(40).fill(200));
+console.log('40 response prefix reads completed');
+""",
+            ],
+            env={
+                **os.environ,
+                "HTTP_PROXY": f"http://127.0.0.1:{proxy.port}",
+                "HTTPS_PROXY": f"http://127.0.0.1:{proxy.port}",
+                "NODE_USE_ENV_PROXY": "1",
+                "NODE_EXTRA_CA_CERTS": str(proxy.data / "ca/proxelar-ca.pem"),
+            },
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        assert result.returncode == 0, result.stderr
+        assert "40 response prefix reads completed" in result.stdout
+    finally:
+        proxy.close()
 
 
 def test_slow_responses_do_not_block_other_requests_to_the_same_origin(tmp_path):

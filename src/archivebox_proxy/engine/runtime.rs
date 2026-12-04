@@ -323,6 +323,7 @@ impl Runtime {
             }
         }
         if self.args.cache && policy == "auto" {
+            let mut cancelled = false;
             loop {
                 let waiting = {
                     let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
@@ -360,11 +361,14 @@ impl Runtime {
                     tracing::info!("HIT {source} {id} {method} {uri}");
                     return replay(hit, method);
                 }
-                if outcome != Outcome::Cancelled {
+                if outcome != Outcome::Cancelled || cancelled {
                     break;
                 }
-                // A cancelled fill elects a single replacement under the same
-                // lock; an origin failure is shared without multiplying retries.
+                // One cancelled download can share a replacement, but repeated
+                // cancellations mean clients may only want a response prefix.
+                // Let those waiters forward independently instead of serializing
+                // them behind clients that will never finish filling the cache.
+                cancelled = true;
             }
         }
         tracing::info!(
