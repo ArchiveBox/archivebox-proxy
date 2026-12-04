@@ -148,6 +148,38 @@ fn opened_replay_survives_eviction() {
 }
 
 #[test]
+fn replay_reads_committed_rows_while_metadata_writer_is_busy() {
+    let tmp = tempfile::tempdir().unwrap();
+    let c = cache(tmp.path(), 50 << 30);
+    assert!(put(&c, "svg", &svg()));
+    std::thread::scope(|scope| {
+        let mut writer = c.db.lock().unwrap();
+        let tx = writer.transaction().unwrap();
+        tx.execute("UPDATE responses SET expires=0 WHERE key='svg'", [])
+            .unwrap();
+        let (send, received) = std::sync::mpsc::channel();
+        let cache = &c;
+        scope.spawn(move || {
+            let _ = send.send(cache.get("svg", false, "GET"));
+        });
+        // This is a real uncommitted SQLite write. WAL readers must still serve
+        // the previous complete response without waiting for maintenance.
+        let replay = received.recv_timeout(Duration::from_secs(1));
+        tx.commit().unwrap();
+        drop(writer);
+        same_file(
+            replay
+                .expect("cache hit waited for the metadata writer")
+                .unwrap()
+                .unwrap()
+                .file,
+            &svg(),
+        );
+    });
+    assert!(c.get("svg", false, "GET").unwrap().is_none());
+}
+
+#[test]
 fn staged_capture_preserves_inode_and_live_writer_lock() {
     use std::os::unix::fs::MetadataExt;
     let tmp = tempfile::tempdir().unwrap();

@@ -42,6 +42,7 @@ pub struct Replay {
 pub struct Cache {
     pub root: PathBuf,
     pub db: Mutex<Connection>,
+    reader: Mutex<Connection>,
     pub blobs: PathBuf,
     max_bytes: u64,
     ttl: f64,
@@ -434,9 +435,16 @@ impl Cache {
             // Invalidate only rebuildable responses, preserving queued captures.
             db.execute_batch("BEGIN; DELETE FROM responses; PRAGMA user_version=1; COMMIT;")?;
         }
+        // WAL can serve the last committed response while recency updates or
+        // eviction write metadata. Sharing the writer's mutex defeats that.
+        let reader = Connection::open_with_flags(
+            root.join("cache.sqlite3"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
         Ok(Self {
             root,
             db: Mutex::new(db),
+            reader: Mutex::new(reader),
             blobs,
             max_bytes,
             ttl,
@@ -449,9 +457,10 @@ impl Cache {
     }
 
     pub fn get(&self, key: &str, historical: bool, method: &str) -> Result<Option<Replay>> {
-        let _files = self.files.lock().unwrap_or_else(|e| e.into_inner());
+        // Bodies are immutable: open either retains the complete inode or fails
+        // after eviction. Neither case needs the publication/cleanup mutex.
         let row: Option<(String, u16, String, i64, f64)> = self
-            .db
+            .reader
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .query_row(
@@ -650,17 +659,22 @@ impl Cache {
     }
 
     pub fn prune(&self) -> Result<()> {
+        // Hits keep recording recency while this snapshot is written to disk.
+        let used: Vec<_> = self
+            .used
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain()
+            .collect();
         {
             let mut db = self.db.lock().unwrap_or_else(|e| e.into_inner());
             let tx = db.transaction()?;
-            let mut used = self.used.lock().unwrap_or_else(|e| e.into_inner());
-            for (key, time) in used.drain() {
-                tx.execute(
-                    "UPDATE responses SET used=? WHERE key=?",
-                    params![time, key],
-                )?;
+            {
+                let mut update = tx.prepare("UPDATE responses SET used=? WHERE key=?")?;
+                for (key, time) in used {
+                    update.execute(params![time, key])?;
+                }
             }
-            drop(used);
             tx.commit()?;
         }
         let rows: Vec<(String, String, i64)> = {
