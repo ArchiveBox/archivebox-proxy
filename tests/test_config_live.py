@@ -152,6 +152,24 @@ def test_tui_interception_preserves_cache_and_restores_terminal(tmp_path, archiv
             screen_contains(b"disk")
         else:
             assert "💾".encode() not in captured
+        if archive is None:
+            # A client reset before headers produces a synthetic completion for
+            # the inspector, not an HTTP 502 received from the upstream server.
+            delayed = "https://httpbingo.org/delay/3?cancel-tui-before-headers=1"
+            request = subprocess.Popen(
+                [*curl[:-1], "--http2", delayed],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            deadline = time.monotonic() + 10
+            while delayed not in (data / "proxy.log").read_text():
+                assert time.monotonic() < deadline
+                time.sleep(0.01)
+            assert request.poll() is None
+            request.terminate()
+            cancelled_body, _ = request.communicate(timeout=5)
+            assert cancelled_body == b""
+            screen_contains(b"internal")
         health = subprocess.run(
             [*curl[:-1], "--include", "https://archivebox-proxy.localhost/health"],
             capture_output=True,

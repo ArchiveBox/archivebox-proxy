@@ -12,3 +12,22 @@
      }
 
      builder
+@@ -567,10 +572,17 @@
+         // future even while it awaits the origin's headers) or an error path that
+         // returns without a response. Normal response and WebSocket paths take
+         // the request out first, so they never get here.
++        // This completion exists only for event consumers; no upstream response
++        // was received. Mark it like other proxy-generated failures so inspectors
++        // do not present its placeholder 502 as an origin's HTTP status.
++        let mut headers = HeaderBlock::new();
++        headers
++            .set("x-proxelar-proxy-error", "exchange ended before response headers")
++            .expect("static proxy error header is valid");
+         let response = ProxiedResponse::new_with_body_metadata(
+             http::StatusCode::BAD_GATEWAY,
+             request.version(),
+-            HeaderBlock::new(),
++            headers,
+             Bytes::new(),
+             BodyMetadata {
+                 truncated: true,
