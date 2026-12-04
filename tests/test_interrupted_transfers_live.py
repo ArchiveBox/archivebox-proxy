@@ -15,6 +15,51 @@ import pytest
 from test_proxy_live import Proxy
 
 
+def test_slow_responses_do_not_block_other_requests_to_the_same_origin(tmp_path):
+    proxy = Proxy(tmp_path / "busy-origin", "--no-record", "--no-replay")
+    downloads = []
+    responses = []
+    try:
+        # These real responses send their headers immediately and continue
+        # streaming for ten seconds. Each occupies one upstream HTTP/1 connection.
+        for index in range(5):
+            connection = http.client.HTTPSConnection(
+                "127.0.0.1",
+                proxy.port,
+                context=ssl.create_default_context(
+                    cafile=str(proxy.data / "ca/proxelar-ca.pem")
+                ),
+                timeout=5,
+            )
+            connection.set_tunnel("httpbingo.org", 443)
+            downloads.append(connection)
+            connection.request(
+                "GET",
+                f"/drip?duration=10&numbytes=1000&delay=0&download={index}",
+                headers={"User-Agent": "archivebox-proxy"},
+            )
+            response = connection.getresponse()
+            responses.append(response)
+            assert response.status == 200
+            assert response.read(1) == b"*"
+        started = time.monotonic()
+        fields, body = proxy.fetch("https://httpbingo.org/get")
+        elapsed = time.monotonic() - started
+        assert fields.split()[1] == b"200"
+        assert json.loads(body)["url"] == "https://httpbingo.org/get"
+        assert elapsed < 5, (
+            f"Unrelated request waited {elapsed:.2f}s for streaming downloads"
+        )
+        # Removing a busy connection from the reuse pool must preserve its
+        # in-flight response, including all bytes still arriving from the origin.
+        for response in responses:
+            assert response.read() == b"*" * 999
+    finally:
+        for connection in downloads:
+            connection.close()
+        proxy.close()
+
+
 def curl(proxy, url):
     return [
         "curl",
