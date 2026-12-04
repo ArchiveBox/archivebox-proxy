@@ -16,6 +16,91 @@ import pytest
 from test_proxy_live import Proxy
 
 
+def test_cancelled_manifest_reader_leaves_complete_offline_response(tmp_path):
+    proxy = Proxy(
+        tmp_path / "manifest-prefix",
+        "--no-record",
+        "--no-replay",
+        "--worker-policy",
+        "offline",
+        "--cache-key-headers",
+        "*",
+    )
+    url = "https://releases.astral.sh/github/versions/main/v1/uv.ndjson"
+    env = {
+        **os.environ,
+        "HTTP_PROXY": f"http://127.0.0.1:{proxy.port}",
+        "HTTPS_PROXY": f"http://127.0.0.1:{proxy.port}",
+        "NODE_USE_ENV_PROXY": "1",
+        "NODE_EXTRA_CA_CERTS": str(proxy.data / "ca/proxelar-ca.pem"),
+    }
+    script = """
+import assert from 'node:assert/strict';
+import {writeFile} from 'node:fs/promises';
+const response = await fetch(process.argv[1], {
+    headers: {'User-Agent': 'archivebox-proxy', 'Accept-Encoding': 'identity'},
+    signal: AbortSignal.timeout(10000),
+});
+assert.equal(response.status, 200);
+if (process.argv[2] === 'prefix') {
+    const reader = response.body.getReader();
+    const {value, done} = await reader.read();
+    assert.equal(done, false);
+    assert.ok(value.length > 0 && value.length < Number(response.headers.get('content-length')));
+    await reader.cancel();
+} else {
+    assert.equal(response.headers.get('x-archivebox-proxy-cache'), 'HIT');
+    await writeFile(process.argv[2], Buffer.from(await response.arrayBuffer()));
+}
+"""
+    try:
+        # Reproduce setup-uv's early close against its actual, finite manifest.
+        # Finishing the origin transfer must not require another client to read
+        # it: the next request is made on the strictly offline listener.
+        subprocess.run(
+            ["node", "--input-type=module", "-e", script, url, "prefix"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=True,
+        )
+        proxy.wait_stored(url)
+        saved = tmp_path / "manifest.ndjson"
+        subprocess.run(
+            ["node", "--input-type=module", "-e", script, url, str(saved)],
+            env={
+                **env,
+                "HTTP_PROXY": f"http://127.0.0.1:{proxy.worker}",
+                "HTTPS_PROXY": f"http://127.0.0.1:{proxy.worker}",
+            },
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=True,
+        )
+        direct = subprocess.run(
+            [
+                "curl",
+                "--noproxy",
+                "*",
+                "--fail",
+                "--silent",
+                "--show-error",
+                "--max-time",
+                "15",
+                url,
+            ],
+            capture_output=True,
+            timeout=20,
+            check=True,
+        ).stdout
+        assert saved.read_bytes() == direct
+        assert all(json.loads(line)["artifacts"] for line in direct.splitlines())
+    finally:
+        proxy.close()
+
+
 def test_concurrent_prefix_reads_do_not_serialize_after_repeated_cancellation(tmp_path):
     proxy = Proxy(tmp_path / "response-prefix", "--no-record", "--no-replay")
     try:
@@ -227,15 +312,15 @@ def test_cancelled_cold_leader_releases_follower_without_caching_prefix(tmp_path
         assert all(follower.returncode == 0 for follower in followers), completed
         assert all(len(content) == 600 for content, _ in completed)
         content = completed[0][0]
-        # Exactly one waiter may replace the cancelled origin attempt. Letting
-        # every waiter forward multiplies traffic precisely when clients fail.
+        # The finite origin transfer finishes after the leader disconnects.
+        # Every waiter must use that complete capture, without a second fetch.
         assert (
             sum(
                 "x-archivebox-proxy-cache: hit"
                 in (tmp_path / f"follower-{i}.headers").read_text().lower()
                 for i in range(8)
             )
-            == 7
+            == 8
         )
         proxy.wait_stored(url)
         fields, repeated = proxy.fetch(url)
@@ -245,7 +330,12 @@ def test_cancelled_cold_leader_releases_follower_without_caching_prefix(tmp_path
             assert db.execute("SELECT status,size FROM responses").fetchall() == [
                 (200, 600)
             ]
-        assert "Capture incomplete" in proxy.log_path.read_text()
+        log = proxy.log_path.read_text()
+        assert "Capture incomplete" not in log
+        assert (
+            sum("MISS visitor" in line and url in line for line in log.splitlines())
+            == 1
+        )
     finally:
         for child in children:
             if child.poll() is None:

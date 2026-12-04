@@ -239,17 +239,18 @@ def test_failed_origin_releases_concurrent_cache_waiters(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "url",
+    "url,finishes",
     [
-        "https://httpbingo.org/drip?duration=3&numbytes=300&delay=0",
-        "https://httpbingo.org/sse?count=10&duration=3&delay=0",
+        ("https://httpbingo.org/drip?duration=3&numbytes=300&delay=0", True),
+        ("https://httpbingo.org/sse?count=10&duration=3&delay=0", False),
     ],
 )
-def test_cancelled_response_is_not_cached(tmp_path, url):
+def test_cancelled_response_finishes_only_known_length(tmp_path, url, finishes):
     proxy = Proxy(tmp_path / "cancel")
     try:
         # Both origins really stream for three seconds. SSE has no declared
-        # length, so only native EOF tracking can distinguish it from a prefix.
+        # length, so it must remain cancellable. The finite response can finish
+        # into its bounded disk capture after the client stops reading.
         result = subprocess.run(
             [
                 "curl",
@@ -282,11 +283,18 @@ def test_cancelled_response_is_not_cached(tmp_path, url):
         else:
             raise AssertionError(log.read_text())
         with sqlite3.connect(proxy.data / "cache.sqlite3") as db:
-            assert db.execute("SELECT count(*) FROM responses").fetchone()[0] == 0
+            assert db.execute("SELECT status,size FROM responses").fetchall() == (
+                [(200, 300)] if finishes else []
+            )
         fields, complete = proxy.fetch(url)
-        assert b"x-archivebox-proxy-cache:" not in fields
+        if finishes:
+            assert b"x-archivebox-proxy-cache: HIT" in fields
+            assert complete == b"*" * 300
+        else:
+            assert b"x-archivebox-proxy-cache:" not in fields
         assert len(complete) > len(result.stdout)
-        proxy.wait_stored(url)
+        if not finishes:
+            proxy.wait_stored(url)
         fields, replayed = proxy.fetch(url, worker=True)
         assert b"x-archivebox-proxy-cache: HIT" in fields
         assert replayed == complete
@@ -393,7 +401,8 @@ def test_local_replay_failure_does_not_replace_origin_response(tmp_path):
         ).fetchone() == (200,)
 
 
-def test_large_download_and_parallel_replay_use_bounded_memory(tmp_path):
+@pytest.mark.parametrize("cancel", [False, True])
+def test_large_download_and_parallel_replay_use_bounded_memory(tmp_path, cancel):
     import hashlib
     import threading
 
@@ -453,7 +462,40 @@ def test_large_download_and_parallel_replay_use_bounded_memory(tmp_path):
     monitor_thread = threading.Thread(target=monitor)
     monitor_thread.start()
     try:
-        assert "x-archivebox-proxy-cache: hit" not in download("cold")
+        if cancel:
+            # Close an actual large origin download after its first bytes. The
+            # remaining body must reach disk without a full-body heap copy or
+            # another client completing the upstream request on our behalf.
+            client = subprocess.Popen(
+                [
+                    "curl",
+                    "--noproxy",
+                    "",
+                    "--fail",
+                    "--silent",
+                    "--show-error",
+                    "--max-time",
+                    "30",
+                    "--proxy",
+                    f"http://127.0.0.1:{proxy.port}",
+                    "--cacert",
+                    str(proxy.data / "ca/proxelar-ca.pem"),
+                    url,
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            try:
+                assert client.stdout.read(4096).startswith(b"PK")
+            finally:
+                client.terminate()
+                client.communicate(timeout=5)
+            # A waiting reader must receive a HIT from the original transfer.
+            # Use the same download deadline as the uninterrupted case: the
+            # metadata-only wait starts too early while 203 MB is still arriving.
+            assert "x-archivebox-proxy-cache: hit" in download("completed")
+        else:
+            assert "x-archivebox-proxy-cache: hit" not in download("cold")
         proxy.wait_stored(url)
         with ThreadPoolExecutor(max_workers=4) as pool:
             results = list(pool.map(download, [f"warm-{i}" for i in range(4)]))
