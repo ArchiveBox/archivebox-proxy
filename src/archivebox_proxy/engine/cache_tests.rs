@@ -396,7 +396,8 @@ fn completed_capture_and_optional_origin_restrictions_remain_separate() {
         "https://httpbingo.org/get?GoogleAccessId=public-test&Signature=expired&Expires=1",
     ] {
         let h = fields("Location", url);
-        assert!(expiry(&h, now, DAY, false, 302) <= now);
+        assert!(expiry(&h, now, DAY, false, 302) >= now + DAY);
+        assert!(redirect_expiry(&h, now, 302) <= now);
         assert!(expiry(&h, now, DAY, true, 302) <= now);
     }
     assert!(!complete_response(
@@ -470,7 +471,7 @@ fn completed_capture_and_optional_origin_restrictions_remain_separate() {
 }
 
 #[test]
-fn expired_signed_redirects_remain_available_offline() {
+fn signed_credentials_do_not_expire_saved_redirect_bytes() {
     let tmp = tempfile::tempdir().unwrap();
     let forced = cache(tmp.path(), 50 << 30);
     let fields = vec![(
@@ -488,7 +489,8 @@ fn expired_signed_redirects_remain_available_offline() {
             )
             .unwrap()
     );
-    assert!(forced.get("redirect", false, "GET").unwrap().is_none());
+    assert!(forced.get("redirect", false, "GET").unwrap().is_some());
+    assert!(redirect_expiry(&fields, epoch(), 307) <= epoch());
     assert!(forced.get("redirect", true, "GET").unwrap().is_some());
 }
 

@@ -148,9 +148,71 @@ impl Runtime {
         if let Some(hit) = hit
             && self.cache_matches(request, hit.status, &hit.headers, hit.size)?
         {
+            if !historical
+                && !self.args.cache_respect_headers
+                && cache::redirect_expiry(&hit.headers, cache::epoch(), hit.status)
+                    <= cache::epoch()
+                && !self.redirect_target_cached(request, &hit).await?
+            {
+                return Ok(None);
+            }
             return Ok(Some(hit));
         }
         Ok(None)
+    }
+
+    async fn redirect_target_cached(
+        self: &Arc<Self>,
+        request: &ProxiedRequest,
+        redirect: &Replay,
+    ) -> Result<bool> {
+        if !matches!(request.method().as_str(), "GET" | "HEAD") {
+            return Ok(false);
+        }
+        let Some((_, location)) = redirect
+            .headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("location"))
+        else {
+            return Ok(false);
+        };
+        let source = url::Url::parse(&request.uri().to_string())?;
+        let Ok(target) = source.join(location) else {
+            return Ok(false);
+        };
+        // A signed download already on disk needs no valid origin credential.
+        // Follow ordinary redirect header handling to check the exact target
+        // representation, preserving cookies/authentication on same-origin hops.
+        // Never refresh a warm download just because its redirect signature aged.
+        let cross_origin = source.origin() != target.origin();
+        let fields = cache::headers(request.headers())
+            .into_iter()
+            .filter(|(name, _)| {
+                !name.eq_ignore_ascii_case("host")
+                    && !(cross_origin
+                        && ["authorization", "cookie"]
+                            .iter()
+                            .any(|s| name.eq_ignore_ascii_case(s)))
+            })
+            .collect::<Vec<_>>();
+        let target = ProxiedRequest::new(
+            request.method().clone(),
+            target.as_str().parse()?,
+            request.version(),
+            header_block(&fields)?,
+            Bytes::new(),
+            request.time(),
+        );
+        let key = cache::fingerprint(&target, &self.args.cache_key_headers, false);
+        let method = target.method().to_string();
+        let cache = self.cache.clone();
+        let hit = tokio::task::spawn_blocking(move || cache.get(&key, false, &method)).await??;
+        match hit {
+            Some(hit) if (200..300).contains(&hit.status) => {
+                self.cache_matches(&target, hit.status, &hit.headers, hit.size)
+            }
+            _ => Ok(false),
+        }
     }
 
     async fn lookup(

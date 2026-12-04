@@ -331,11 +331,20 @@ pub fn expiry(
             expires = expires.min(value.parse::<f64>().unwrap_or(now));
         }
     }
-    // Cached redirect bodies remain useful offline, but a fresh online client
-    // may not have the signed target cached. Refresh expired credentials so
-    // that client can still download it, independently of Cache-Control.
+    if respect_headers {
+        expires = expires.min(redirect_expiry(fields, now, status));
+    }
+    expires
+}
+
+/// A signed URL can expire while its cached response remains usable. Keep its
+/// credential deadline separate from the lifetime of saved response bytes.
+pub fn redirect_expiry(fields: &[(String, String)], now: f64, status: u16) -> f64 {
+    let mut expires = f64::INFINITY;
     if (300..400).contains(&status)
-        && let Some(location) = hs.get("location")
+        && let Some((_, location)) = fields
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("location"))
     {
         let query = location
             .split_once('?')
@@ -457,7 +466,7 @@ impl Cache {
         let now = epoch();
         if !historical
             && (expires <= now
-                || (self.respect_headers || (300..400).contains(&status))
+                || self.respect_headers
                     && expiry(&fields, now, self.ttl, self.respect_headers, status) <= now)
         {
             return Ok(None);

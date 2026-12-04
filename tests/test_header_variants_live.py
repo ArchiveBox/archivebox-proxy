@@ -362,10 +362,21 @@ def test_cache_policy_for_control_responses_and_expired_credentials(
                 assert b"x-archivebox-proxy-cache: HIT" in repeated
                 assert replayed == content
                 if "/redirect-to?" in url:
-                    # New online clients need a usable signed URL even when
-                    # the earlier redirect and download remain saved offline.
+                    # Missing targets need fresh credentials. Once the target
+                    # is cached, expiry must not force an upstream refresh.
                     refreshed, _ = proxy.fetch(url)
                     assert b"x-archivebox-proxy-cache: HIT" not in refreshed
+                    location = next(
+                        line.split(b": ", 1)[1].decode()
+                        for line in fields.split(b"\r\n")
+                        if line.startswith(b"location: ")
+                    )
+                    _, target = proxy.fetch(location)
+                    proxy.wait_stored(location)
+                    cached, _ = proxy.fetch(url)
+                    assert b"x-archivebox-proxy-cache: HIT" in cached
+                    _, replayed_target = proxy.fetch(location, worker=True)
+                    assert replayed_target == target
                 continue
             deadline = time.monotonic() + 5
             while time.monotonic() < deadline:
@@ -382,7 +393,7 @@ def test_cache_policy_for_control_responses_and_expired_credentials(
             assert b"x-archivebox-proxy-cache: HIT" not in repeated
         with sqlite3.connect(proxy.data / "cache.sqlite3") as db:
             assert db.execute("SELECT count(*) FROM responses").fetchone()[0] == (
-                0 if respect_headers else len(urls)
+                0 if respect_headers else len(urls) + len(signatures)
             )
     finally:
         proxy.close()
