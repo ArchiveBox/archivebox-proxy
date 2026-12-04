@@ -1,0 +1,43 @@
+tests/test_config_live.py
+  s_e992494a266dfb::t_952d59a44361e1 130,136-137
+  s_e992494a266dfb::t_91cd104dcddbb5 25,43-47,106-110,112-113,116
+  s_e992494a266dfb::t_225cafdcf501a7 26,48-50,126,129,134-135
+  s_e992494a266dfb::t_401e0e4a5cc392 80-81
+  s_e992494a266dfb::t_38bce1ceb2d5a6 117,131-133
+  s_e992494a266dfb::t_bcf69471fbd2ea 128
+  s_e992494a266dfb::t_2d0366525f9cbd 111
+src/archivebox_proxy/engine/main.rs
+  s_e992494a266dfb::t_bcf69471fbd2ea 332
+  s_e992494a266dfb::t_38bce1ceb2d5a6 334-336,339-341
+  s_e992494a266dfb::t_89c3675576052b 322,328-331,333,337-338,342-349
+src/archivebox_proxy/engine/archive.rs
+  s_e992494a266dfb::t_38bce1ceb2d5a6 304-308,313-315
+  s_e992494a266dfb::t_89c3675576052b 299,302-303,309-312
+src/archivebox_proxy/engine/runtime.rs
+  s_e992494a266dfb::t_bcf69471fbd2ea 80-81,86-89,279,546,548-552,554,584-586,591-592,595-602,608-620
+  s_e992494a266dfb::t_0010792eba540d 82-85,577-583,587-590,593-594,603-607
+  s_e992494a266dfb::t_38bce1ceb2d5a6 306-307,309-310,691-694
+  s_e992494a266dfb::t_5211f2265abe6b 245-248,332,669,671-672
+  s_e992494a266dfb::t_89c3675576052b 298,308,373,688-690
+  s_e992494a266dfb::t_f1a9749dbe96af 553,621
+src/archivebox_proxy/engine/patches/proxelar.ui.patch
+  s_e992494a266dfb::t_79d8ffa1baf7bd 113,125,130-138,140-158,161-182,184-218,220-228,230-247,249,261-283,293-320,322-329,331-347,349-357,359-376,378-385,387-403,405-406,411-412,424-442
+  s_e992494a266dfb::t_38bce1ceb2d5a6 34,38-49,71,80,183,251-259,284-292,414-422
+  s_e992494a266dfb::t_48127d89d7c03c 1-33,35-37,50-70,72-79,81-112,114-124,126-129,139,159-160,219,229,248,250,260,321,330,348,358,377,386,404,407-410,413,423
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "6d676c3e5f4dc7e0ed3661040b2eff4f933faf15",
+  "prompts": {},
+  "sessions": {
+    "s_e992494a266dfb": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a21b00-614e-76e3-8c96-eb0b6a9dc69d",
+        "model": "gpt-6-astra"
+      },
+      "human_author": "Nick Sweeting <git@sweeting.me>"
+    }
+  }
+}
