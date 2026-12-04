@@ -650,7 +650,7 @@ impl Cache {
     }
 
     pub fn prune(&self) -> Result<()> {
-        let rows: Vec<(String, String, i64)> = {
+        {
             let mut db = self.db.lock().unwrap_or_else(|e| e.into_inner());
             let tx = db.transaction()?;
             let mut used = self.used.lock().unwrap_or_else(|e| e.into_inner());
@@ -662,6 +662,15 @@ impl Cache {
             }
             drop(used);
             tx.commit()?;
+        }
+        let rows: Vec<(String, String, i64)> = {
+            // Sorting a large cache can take seconds under load. A separate WAL
+            // reader keeps that scan off the mutex used by request lookups and
+            // publication. Eviction already accepts an approximate snapshot.
+            let db = Connection::open_with_flags(
+                self.root.join("cache.sqlite3"),
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )?;
             let mut statement =
                 db.prepare("SELECT key,filename,size FROM responses ORDER BY used DESC")?;
             statement
