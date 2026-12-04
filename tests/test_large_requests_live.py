@@ -88,7 +88,17 @@ def test_large_interrupted_uploads_do_not_buffer_files_in_memory(tmp_path):
                 sent, response = 0, b""
                 with prefix.open("rb") as stream:
                     while chunk := stream.read(64 * 1024):
-                        conn.sendall(chunk)
+                        try:
+                            conn.sendall(chunk)
+                        except OSError as error:
+                            # Preserve the failed transfer's progress and native
+                            # diagnostics so CI distinguishes origin rejection
+                            # from a stalled request body before cleanup.
+                            error.add_note(
+                                f"Upload {index} stopped after {sent} bytes.\n"
+                                + proxy.log_path.read_text()[-16000:]
+                            )
+                            raise
                         sent += len(chunk)
                 assert sent == prefix.stat().st_size
                 if index == 0:
