@@ -24,6 +24,59 @@ use tokio::{sync::mpsc, task::JoinSet};
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::{Layer, layer::SubscriberExt, util::SubscriberInitExt};
 
+fn tui_header(runtime: &Runtime, width: u16) -> String {
+    use proxelar::interface::format_size;
+    // These are in-memory totals maintained by publication, pruning and archive
+    // discovery. Rendering never takes a database lock or touches the disk.
+    let (bytes, bodies) = runtime.cache.totals();
+    let (archive_bytes, archives) = runtime.archive.totals();
+    let (hits, misses) = runtime.cache_hits();
+    let size = |bytes: u64| {
+        if bytes >= 1 << 30 {
+            format!("{:.1}GB", bytes as f64 / (1u64 << 30) as f64)
+        } else {
+            format_size(bytes as usize)
+        }
+    };
+    let rate = if hits + misses == 0 {
+        "—".into()
+    } else {
+        format!("{:.1}%", 100.0 * hits as f64 / (hits + misses) as f64)
+    };
+    let stats = [
+        format!("archivebox-proxy v{}", env!("CARGO_PKG_VERSION")),
+        format!(
+            "Disk cache  {} / {:.0}GB · {bodies} {}",
+            size(bytes),
+            runtime.args.cache_gb,
+            if bodies == 1 { "body" } else { "bodies" }
+        ),
+        format!("Disk lookups  {rate} hit · {hits}/{}", hits + misses),
+        format!(
+            "WACZ  {} · {archives} {}",
+            size(archive_bytes),
+            if archives == 1 { "file" } else { "files" }
+        ),
+    ];
+    if width < 140 {
+        return format!(
+            "+-------+  {}\n| [___] |  {}\n+-------+  {}\n           {}",
+            stats[0], stats[1], stats[2], stats[3]
+        );
+    }
+    const LOGO: &str = r#" █████╗ ██████╗  ██████╗██╗  ██╗██╗██╗   ██╗███████╗ ██████╗  ██████╗ ██╗  ██╗
+██╔══██╗██╔══██╗██╔════╝██║  ██║██║██║   ██║██╔════╝ ██╔══██╗██╔═══██╗╚██╗██╔╝
+███████║██████╔╝██║     ███████║██║██║   ██║█████╗   ██████╔╝██║   ██║ ╚███╔╝
+██╔══██║██╔══██╗██║     ██╔══██║██║╚██╗ ██╔╝██╔══╝   ██╔══██╗██║   ██║ ██╔██╗
+██║  ██║██║  ██║╚██████╗██║  ██║██║ ╚████╔╝ ███████╗ ██████╔╝╚██████╔╝██╔╝ ██╗
+╚═╝  ╚═╝╚═╝  ╚═╝ ╚═════╝╚═╝  ╚═╝╚═╝  ╚═══╝  ╚══════╝ ╚═════╝  ╚═════╝ ╚═╝  ╚═╝"#;
+    LOGO.lines()
+        .enumerate()
+        .map(|(i, line)| format!("{line:<82} {}", stats.get(i).map_or("", String::as_str)))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 struct Log {
     file: File,
     path: PathBuf,
@@ -318,6 +371,7 @@ async fn run() -> Result<()> {
     );
     if tui {
         let shutdown = stop.clone();
+        let ui_runtime = runtime.clone();
         background.spawn(async move {
             proxelar::interface::tui::run_with_config(
                 ui_rx,
@@ -327,9 +381,17 @@ async fn run() -> Result<()> {
                 shutdown,
                 proxelar::interface::tui::TuiConfig {
                     title: format!("archivebox-proxy v{} · Proxelar", env!("CARGO_PKG_VERSION")),
+                    header: Some(Arc::new(move |width| tui_header(&ui_runtime, width))),
+                    response_size_suffix: Some(|response| {
+                        if response.headers().get("x-archivebox-proxy-cache") == Some(b"STORED") {
+                            " 💾"
+                        } else {
+                            ""
+                        }
+                    }),
                     response_column: Some(proxelar::interface::tui::ResponseColumn {
                         title: "Source",
-                        width: 24,
+                        width: 13,
                         value: |response| {
                             if let Some(source) =
                                 response.headers().get("x-archivebox-proxy-source")
@@ -339,9 +401,9 @@ async fn run() -> Result<()> {
                                 || response.headers().get("x-archivebox-proxy-cache")
                                     == Some(b"ERROR")
                             {
-                                "proxy".into()
+                                "↫ internal".into()
                             } else {
-                                "upstream".into()
+                                "🌐 web".into()
                             }
                         },
                     }),

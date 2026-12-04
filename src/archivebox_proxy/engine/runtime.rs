@@ -14,7 +14,10 @@ use std::{
     collections::HashMap,
     io::Seek,
     net::IpAddr,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tokio::sync::{Semaphore, mpsc, watch};
@@ -42,6 +45,8 @@ pub struct Runtime {
     pending: Mutex<HashMap<String, Pending>>,
     lookups: Semaphore,
     log: Mutex<()>,
+    hits: AtomicU64,
+    misses: AtomicU64,
 }
 
 impl Runtime {
@@ -59,6 +64,8 @@ impl Runtime {
             pending: Mutex::new(HashMap::new()),
             lookups: Semaphore::new(4096),
             log: Mutex::new(()),
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
         }
     }
 
@@ -288,14 +295,24 @@ impl Runtime {
             &self.args.cache_key_headers,
             self.args.cache_respect_headers,
         );
-        if self.args.cache
-            && policy != "record"
-            && let Some(hit) = self
+        if self.args.cache && policy != "record" {
+            let hit = self
                 .get(&key, matches!(policy, "replay" | "offline"), request)
-                .await?
-        {
-            tracing::info!("HIT {source} {id} {method} {uri}");
-            return replay(hit, method, "disk cache");
+                .await?;
+            // Count the initial lookup once per request, excluding cache bypass
+            // and internal redirect checks. No persistent statistics writes.
+            if self.args.interface == "tui" {
+                if hit.is_some() {
+                    &self.hits
+                } else {
+                    &self.misses
+                }
+                .fetch_add(1, Ordering::Relaxed);
+            }
+            if let Some(hit) = hit {
+                tracing::info!("HIT {source} {id} {method} {uri}");
+                return replay(hit, method, "disk cache");
+            }
         }
         if self.args.replay && policy != "record" {
             let archive = self.archive.clone();
@@ -402,7 +419,7 @@ impl Runtime {
         }
     }
 
-    async fn event(self: Arc<Self>, worker: bool, event: ProxyEvent) -> Result<()> {
+    async fn event(self: Arc<Self>, worker: bool, event: ProxyEvent) -> Result<bool> {
         match event {
             ProxyEvent::RequestComplete {
                 id,
@@ -426,10 +443,10 @@ impl Runtime {
                         || response.headers().get("x-archivebox-proxy-cache") == Some(b"HIT"))
                 {
                     self.finish(&key, owner, Outcome::Block(response.status().as_u16()));
-                    return Ok(());
+                    return Ok(false);
                 }
                 let mut outcome = Outcome::Done;
-                let result: Result<()> = async {
+                let result: Result<bool> = async {
                     // Disk capture keeps only a preview in memory. Proxelar hands
                     // us the file only after the complete response has been flushed.
                     if request.body_metadata().truncated
@@ -462,7 +479,7 @@ impl Runtime {
                             &fields,
                             response.body_metadata().total_seen as u64,
                         )? {
-                            return Ok(());
+                            return Ok(false);
                         }
                         let cache = self.cache.clone();
                         let key = key.clone();
@@ -482,8 +499,9 @@ impl Runtime {
                             request.method(),
                             request.uri()
                         );
+                        return Ok(stored);
                     }
-                    Ok(())
+                    Ok(false)
                 }
                 .await;
                 self.finish(
@@ -521,6 +539,7 @@ impl Runtime {
                     )
                 })
                 .await?
+                .map(|()| false)
             }
         }
     }
@@ -538,25 +557,8 @@ impl Runtime {
                 Some(done)=jobs.join_next(),if !jobs.is_empty()=>{ report(done); },
                 event=events.recv()=>{
                     let Some(event)=event else{break;};
-                    if let Some(ui_events) = &ui_events {
-                        // Inspection must not delay cache writes or retain open
-                        // spool files. Proxelar's UI displays body metadata and
-                        // bounded previews, never the complete disk capture.
-                        let mut display = event.clone();
-                        if let ProxyEvent::RequestComplete { request, response, body_file, cancelled, .. } = &mut display {
-                            *body_file = None;
-                            let source = self.display_source(worker, request, response, *cancelled);
-                            let mut headers = response.headers().clone();
-                            headers.set("x-archivebox-proxy-source", source.as_bytes())?;
-                            **response = ProxiedResponse::new_with_body_metadata(
-                                response.status(), response.version(), headers,
-                                response.body().clone(), response.body_metadata(), response.time(),
-                            );
-                        }
-                        let _ = ui_events.try_send(display);
-                    }
                     if jobs.len()>=128 && let Some(done)=jobs.join_next().await {report(done);}
-                    jobs.spawn(self.clone().event(worker,event));
+                    jobs.spawn(self.clone().display_event(worker,event,ui_events.clone()));
                 }
             }
         }
@@ -566,7 +568,7 @@ impl Runtime {
             {
                 report(done);
             }
-            jobs.spawn(self.clone().event(worker, event));
+            jobs.spawn(self.clone().display_event(worker, event, ui_events.clone()));
         }
         while let Some(done) = jobs.join_next().await {
             report(done);
@@ -574,49 +576,65 @@ impl Runtime {
         Ok(())
     }
 
-    fn display_source(
-        &self,
+    async fn display_event(
+        self: Arc<Self>,
         worker: bool,
-        request: &ProxiedRequest,
-        response: &ProxiedResponse,
-        cancelled: bool,
-    ) -> String {
-        if cancelled {
-            return "cancelled".into();
+        event: ProxyEvent,
+        ui_events: Option<mpsc::Sender<ProxyEvent>>,
+    ) -> Result<()> {
+        // Keep inspection metadata without retaining another capture file.
+        // Publish the completed row after persistence so the save indicator
+        // describes cache.put's result, not merely receiving an upstream body.
+        let mut display = ui_events.as_ref().map(|_| event.clone());
+        if let Some(ProxyEvent::RequestComplete { body_file, .. }) = &mut display {
+            *body_file = None;
         }
-        let source = response
-            .headers()
-            .get("x-archivebox-proxy-source")
-            .unwrap_or(b"upstream");
-        if source == b"proxy"
-            || response.headers().contains_key("x-proxelar-proxy-error")
+        let result = self.event(worker, event).await;
+        if let (Some(mut display), Some(ui_events)) = (display, ui_events) {
+            if let ProxyEvent::RequestComplete { response, .. } = &mut display {
+                let source = Self::display_source(response);
+                let mut headers = response.headers().clone();
+                headers.set("x-archivebox-proxy-source", source.as_bytes())?;
+                // This copy goes only to the inspector. Ignore an upstream
+                // cache marker: only this process can confirm it saved a body.
+                headers.remove("x-archivebox-proxy-cache");
+                if matches!(result, Ok(true)) {
+                    headers.set("x-archivebox-proxy-cache", "STORED")?;
+                }
+                **response = ProxiedResponse::new_with_body_metadata(
+                    response.status(),
+                    response.version(),
+                    headers,
+                    response.body().clone(),
+                    response.body_metadata(),
+                    response.time(),
+                );
+            }
+            let _ = ui_events.try_send(display);
+        }
+        result.map(|_| ())
+    }
+
+    pub fn cache_hits(&self) -> (u64, u64) {
+        (
+            self.hits.load(Ordering::Relaxed),
+            self.misses.load(Ordering::Relaxed),
+        )
+    }
+
+    fn display_source(response: &ProxiedResponse) -> &'static str {
+        if response.headers().contains_key("x-proxelar-proxy-error")
             || response.headers().get("x-archivebox-proxy-cache") == Some(b"ERROR")
         {
-            return "proxy".into();
+            return "↫ internal";
         }
-        // A complete upstream response followed every enabled lookup. Reuse
-        // the lookup predicate so bypassed requests never appear as misses.
-        // This is display-only metadata: no additional cache or archive reads.
-        let lookup = self.policy(worker) != "record" && !self.skips_lookup(request);
-        let mut parts = Vec::with_capacity(3);
-        if self.args.cache && lookup {
-            parts.push(if source == b"disk cache" {
-                "disk:hit"
-            } else {
-                "disk:miss"
-            });
+        match response.headers().get("x-archivebox-proxy-source") {
+            Some(b"disk cache") => "💾 disk",
+            Some(b"WACZ") => "📦 wacz",
+            Some(b"responses") => "↔️ responses",
+            Some(b"proxy") => "↫ internal",
+            _ => "🌐 web",
         }
-        if source != b"disk cache" && self.args.replay && lookup {
-            parts.push(match source {
-                b"WACZ" => "wacz:hit",
-                b"responses" => "responses:hit",
-                _ => "wacz:miss",
-            });
-        }
-        if source == b"upstream" {
-            parts.push("🌐");
-        }
-        parts.join(" ")
     }
 
     pub async fn maintenance(self: Arc<Self>) -> Result<()> {

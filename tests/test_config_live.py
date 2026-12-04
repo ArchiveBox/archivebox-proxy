@@ -22,7 +22,9 @@ URL = "https://news.ycombinator.com/y18.svg"
 NAVIGATION = {"Sec-Fetch-Mode": "navigate", "Sec-Fetch-Dest": "document"}
 
 
-@pytest.mark.parametrize("archive", [None, "responses", "archivewebpage", "empty"])
+@pytest.mark.parametrize(
+    "archive", [None, "responses", "archivewebpage", "empty", "uncached", "filtered"]
+)
 def test_tui_interception_preserves_cache_and_restores_terminal(tmp_path, archive):
     listener, worker = port(), port()
     data = tmp_path / "proxy"
@@ -44,6 +46,12 @@ def test_tui_interception_preserves_cache_and_restores_terminal(tmp_path, archiv
         collection = tmp_path / "collection"
         collection.mkdir()
         command += ["--archive", str(collection)]
+    elif archive == "uncached":
+        command += ["--no-cache", "--no-replay"]
+    elif archive == "filtered":
+        rules = tmp_path / "rules.json"
+        rules.write_text(json.dumps({"cache_filter": "status:3xx"}))
+        command += ["--rules", str(rules), "--no-replay"]
     elif archive:
         command += ["--archive", str(FIXTURES / archive), "--policy", "offline"]
     else:
@@ -79,6 +87,13 @@ def test_tui_interception_preserves_cache_and_restores_terminal(tmp_path, archiv
     try:
         screen_contains(b"archivebox-proxy")
         screen_contains(b"Source")
+        screen_contains(b"bodies")
+        screen_contains(b"lookups")
+        assert (
+            captured.index(b"Size")
+            < captured.index(b"Source")
+            < captured.index(b"Duration")
+        )
         os.write(terminal, b"i")
         screen_contains(b"INTERCEPT")
         curl = [
@@ -105,12 +120,18 @@ def test_tui_interception_preserves_cache_and_restores_terminal(tmp_path, archiv
         assert b"<svg" in body
         screen_contains(
             {
-                None: b"disk:miss",
-                "empty": b"wacz:miss",
-                "responses": b"responses:hit",
-                "archivewebpage": b"wacz:hit",
+                None: b"web",
+                "empty": b"web",
+                "uncached": b"web",
+                "filtered": b"web",
+                "responses": b"responses",
+                "archivewebpage": b"wacz",
             }[archive]
         )
+        if archive in (None, "empty"):
+            screen_contains("💾".encode())
+        else:
+            assert "💾".encode() not in captured
         deadline = time.monotonic() + 10
         while (
             archive in (None, "empty")
@@ -122,10 +143,14 @@ def test_tui_interception_preserves_cache_and_restores_terminal(tmp_path, archiv
             [*curl, "--include"], capture_output=True, timeout=20, check=False
         )
         assert replay.returncode == 0, replay.stderr
-        assert b"x-archivebox-proxy-cache: HIT" in replay.stdout
-        assert b"x-archivebox-proxy-source: disk cache" in replay.stdout
+        cached = archive not in ("uncached", "filtered")
+        assert (b"x-archivebox-proxy-cache: HIT" in replay.stdout) == cached
+        assert (b"x-archivebox-proxy-source: disk cache" in replay.stdout) == cached
         assert replay.stdout.endswith(body)
-        screen_contains(b"disk:hit")
+        if cached:
+            screen_contains(b"disk")
+        else:
+            assert "💾".encode() not in captured
         health = subprocess.run(
             [*curl[:-1], "--include", "https://archivebox-proxy.localhost/health"],
             capture_output=True,

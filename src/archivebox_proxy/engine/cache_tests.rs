@@ -326,6 +326,10 @@ fn identical_body_keeps_existing_inode_and_distinct_response_headers() {
     );
     same_file(second.file, &svg());
     assert_eq!(db_count(&c), 2);
+    // Multiple request keys sharing one body consume disk space only once.
+    assert_eq!(c.totals(), (before.len(), 1));
+    c.prune().unwrap();
+    assert_eq!(c.totals(), (before.len(), 1));
 }
 
 #[test]

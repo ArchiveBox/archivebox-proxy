@@ -10,7 +10,10 @@ use std::{
     fs::{self, File, TryLockError},
     io::{Read, Seek, Write},
     path::{Path, PathBuf},
-    sync::{Mutex, OnceLock},
+    sync::{
+        Mutex, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tempfile::NamedTempFile;
@@ -45,6 +48,8 @@ pub struct Cache {
     respect_headers: bool,
     files: Mutex<()>,
     used: Mutex<HashMap<String, f64>>,
+    bytes: AtomicU64,
+    bodies: AtomicU64,
 }
 
 pub fn epoch() -> f64 {
@@ -438,6 +443,8 @@ impl Cache {
             respect_headers,
             files: Mutex::new(()),
             used: Mutex::new(HashMap::new()),
+            bytes: AtomicU64::new(0),
+            bodies: AtomicU64::new(0),
         })
     }
 
@@ -609,10 +616,10 @@ impl Cache {
         let path = self.blobs.join(digest);
         // Publish immutable bytes before the row. Existing open descriptors keep
         // working during eviction; no transaction is held over hashing or copying.
-        if !path
+        let published = !path
             .metadata()
-            .is_ok_and(|m| m.is_file() && m.len() == size)
-        {
+            .is_ok_and(|m| m.is_file() && m.len() == size);
+        if published {
             fs::rename(staged.path(), &path)?;
         }
         self.db.lock().unwrap_or_else(|e| e.into_inner()).execute(
@@ -627,6 +634,12 @@ impl Cache {
                 epoch()
             ],
         )?;
+        // Publication already knows whether this immutable body was new. Keep
+        // cheap display totals here; the existing prune scan reconciles them.
+        if published {
+            self.bytes.fetch_add(size, Ordering::Relaxed);
+            self.bodies.fetch_add(1, Ordering::Relaxed);
+        }
         // An adopted inode has moved; duplicate-body staging can be removed now.
         match fs::remove_file(staged.path()) {
             Ok(()) => (),
@@ -682,6 +695,8 @@ impl Cache {
             }
             tx.commit()?;
         }
+        self.bytes.store(used, Ordering::Relaxed);
+        self.bodies.store(kept.len() as u64, Ordering::Relaxed);
         // Approximate snapshots may evict a concurrent publication. Keep only
         // each unlink locked, never the full scan or any disk read/write.
         for entry in fs::read_dir(&self.blobs)? {
@@ -712,6 +727,13 @@ impl Cache {
             }
         }
         Ok(())
+    }
+
+    pub fn totals(&self) -> (u64, u64) {
+        (
+            self.bytes.load(Ordering::Relaxed),
+            self.bodies.load(Ordering::Relaxed),
+        )
     }
 
     pub fn enqueue(&self, url: &str, delay: f64) -> Result<()> {

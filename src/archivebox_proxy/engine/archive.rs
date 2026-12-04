@@ -11,7 +11,10 @@ use std::{
     fs::{self, File},
     io::{self, BufRead, BufReader, Read, Seek, Write},
     path::{Component, Path, PathBuf},
-    sync::Mutex,
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::UNIX_EPOCH,
 };
 use zip::ZipArchive;
@@ -24,6 +27,8 @@ pub struct Archive {
     root: Option<PathBuf>,
     directory: PathBuf,
     db: Mutex<Connection>,
+    bytes: AtomicU64,
+    files: AtomicU64,
 }
 
 impl Archive {
@@ -46,6 +51,8 @@ impl Archive {
             root,
             directory: absolute(index.parent().unwrap_or(Path::new(".")))?,
             db: Mutex::new(db),
+            bytes: AtomicU64::new(0),
+            files: AtomicU64::new(0),
         })
     }
 
@@ -67,12 +74,20 @@ impl Archive {
         let mut files = Vec::new();
         discover(root, &mut files)?;
         let mut current = HashSet::new();
+        let (mut bytes, mut count) = (0, 0);
         for candidate in files {
+            let mut wacz_size = None;
             let indexed = (|| -> Result<()> {
                 let path = self.contained(&candidate)?;
                 let source = path.to_string_lossy().into_owned();
                 current.insert(source.clone());
                 let stat = path.metadata()?;
+                if path
+                    .extension()
+                    .is_some_and(|extension| extension == "wacz")
+                {
+                    wacz_size = Some(stat.len());
+                }
                 let stamp = format!(
                     "{}:{}",
                     stat.len(),
@@ -114,6 +129,9 @@ impl Archive {
             })();
             if let Err(error) = indexed {
                 tracing::warn!(path=%candidate.display(), %error, "Cannot index archive");
+            } else if let Some(size) = wacz_size {
+                bytes += size;
+                count += 1;
             }
         }
         let mut db = self.db.lock().unwrap();
@@ -127,7 +145,18 @@ impl Archive {
             tx.execute("DELETE FROM sources WHERE path=?", [&path])?;
         }
         tx.commit()?;
+        // Discovery already stats these files. Publish that snapshot without
+        // another directory walk, archive read, or aggregate database query.
+        self.bytes.store(bytes, Ordering::Relaxed);
+        self.files.store(count, Ordering::Relaxed);
         Ok(())
+    }
+
+    pub fn totals(&self) -> (u64, u64) {
+        (
+            self.bytes.load(Ordering::Relaxed),
+            self.files.load(Ordering::Relaxed),
+        )
     }
 
     fn entries(&self, path: &Path, output: &mut File) -> Result<()> {
@@ -856,6 +885,7 @@ mod tests {
         let (_temporary, archive, root) = fixture("archivewebpage")?;
         let path = root.join("archivewebpage/archivewebpage.wacz");
         let before = hash(&mut File::open(&path)?)?;
+        assert_eq!(archive.totals(), (path.metadata()?.len(), 1));
         let (status, fields, mut payload) =
             archive.lookup(&get())?.context("missing WACZ response")?;
         assert_eq!(status, 200);
