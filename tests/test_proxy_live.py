@@ -1,5 +1,6 @@
 """Exercise the shipped CLI, real Proxelar transports and live public origins."""
 
+import errno
 import json
 import socket
 import sqlite3
@@ -11,9 +12,19 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+    # Reverse mode binds TCP and QUIC on the same port. A free TCP port can
+    # already belong to an unrelated UDP service, preventing the proxy starting.
+    while True:
+        with socket.socket() as tcp, socket.socket(type=socket.SOCK_DGRAM) as udp:
+            tcp.bind(("127.0.0.1", 0))
+            number = tcp.getsockname()[1]
+            try:
+                udp.bind(("127.0.0.1", number))
+            except OSError as error:
+                if error.errno != errno.EADDRINUSE:
+                    raise
+                continue
+            return number
 
 
 class Proxy:
