@@ -684,10 +684,15 @@ fn report(done: Result<Result<()>, tokio::task::JoinError>) {
     }
 }
 fn block(status: u16, message: &'static str) -> InterceptDecision {
+    let mut fields = vec![("X-ArchiveBox-Proxy-Source".into(), "proxy".into())];
+    // Respond bypasses Proxelar's Block helper so we can identify the source in
+    // the TUI. Preserve its error marker for clients handling proxy failures.
+    if (500..600).contains(&status) {
+        fields.push(("X-ArchiveBox-Proxy-Cache".into(), "ERROR".into()));
+    }
     InterceptDecision::Respond {
         status,
-        headers: header_block(&[("X-ArchiveBox-Proxy-Source".into(), "proxy".into())])
-            .expect("static response source is a valid header"),
+        headers: header_block(&fields).expect("static response headers are valid"),
         body: Bytes::from_static(message.as_bytes()),
     }
 }
