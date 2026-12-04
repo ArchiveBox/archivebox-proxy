@@ -1,6 +1,18 @@
 --- a/proxelar-cli/src/interface/tui/mod.rs
 +++ b/proxelar-cli/src/interface/tui/mod.rs
-@@ -32,6 +32,34 @@
+@@ -11,6 +11,11 @@
+ use proxyapi::{InterceptConfig, ProxyEvent};
+ use proxyapi_models::ProxiedRequest;
+ use ratatui::prelude::*;
++// Embedders use the same styled text types as the terminal renderer.
++pub use ratatui::{
++    style::{Color, Style},
++    text::{Line, Span, Text},
++};
+ use std::io;
+ use std::sync::Arc;
+ use tokio::sync::mpsc;
+@@ -32,6 +37,34 @@
      }
  }
 
@@ -8,7 +20,7 @@
 +/// Only visible rows invoke the column formatter; bodies remain in their capture files.
 +pub struct TuiConfig {
 +    pub title: String,
-+    pub header: Option<Arc<dyn Fn(u16) -> String + Send + Sync>>,
++    pub header: Option<Arc<dyn Fn(u16) -> Text<'static> + Send + Sync>>,
 +    pub theme: Theme,
 +    pub response_column: Option<ResponseColumn>,
 +    pub response_size_suffix: Option<fn(&proxyapi_models::ProxiedResponse) -> &'static str>,
@@ -35,7 +47,7 @@
  pub async fn run(
      event_rx: mpsc::Receiver<ProxyEvent>,
      intercept: Arc<InterceptConfig>,
-@@ -40,13 +68,35 @@
+@@ -40,13 +73,35 @@
      cancel: CancellationToken,
      theme: Theme,
  ) {
@@ -72,7 +84,7 @@
      )
      .await
      {
-@@ -60,7 +110,7 @@
+@@ -60,7 +115,7 @@
      replay_tx: mpsc::Sender<ProxiedRequest>,
      wireguard_setup: Option<Arc<WireGuardSetup>>,
      cancel: CancellationToken,
@@ -81,7 +93,7 @@
  ) -> Result<(), Box<dyn std::error::Error>> {
      enable_raw_mode()?;
      let _guard = RawModeGuard;
-@@ -72,11 +122,16 @@
+@@ -72,11 +127,16 @@
      let mut terminal = Terminal::new(backend)?;
 
      let mut state = AppState::new();
@@ -99,7 +111,7 @@
 
      loop {
          tokio::select! {
-@@ -100,6 +155,12 @@
+@@ -100,6 +160,12 @@
                  None => break,
              },
              _ = render_interval.tick() => {
@@ -119,7 +131,7 @@
      pub frames_follow: bool,
      pub theme: Theme,
 +    pub title: String,
-+    pub header: Option<std::sync::Arc<dyn Fn(u16) -> String + Send + Sync>>,
++    pub header: Option<std::sync::Arc<dyn Fn(u16) -> ratatui::text::Text<'static> + Send + Sync>>,
 +    pub response_column: Option<super::ResponseColumn>,
 +    pub response_size_suffix: Option<fn(&proxyapi_models::ProxiedResponse) -> &'static str>,
  }
@@ -161,7 +173,7 @@
 +    let mut area = f.area();
 +    if let Some(header) = &state.header {
 +        let text = header(area.width);
-+        let height = (text.lines().count() as u16).min(area.height.saturating_sub(10));
++        let height = (text.lines.len() as u16).min(area.height.saturating_sub(10));
 +        let sections =
 +            Layout::vertical([Constraint::Length(height), Constraint::Min(0)]).split(area);
 +        f.render_widget(

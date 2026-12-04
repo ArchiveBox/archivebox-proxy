@@ -86,6 +86,7 @@ def test_tui_interception_preserves_cache_and_restores_terminal(tmp_path, archiv
 
     try:
         screen_contains(b"archivebox-proxy")
+        screen_contains(b"Powered by")
         screen_contains(b"Source")
         screen_contains(b"bodies")
         screen_contains(b"lookups")

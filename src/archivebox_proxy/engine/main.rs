@@ -24,8 +24,9 @@ use tokio::{sync::mpsc, task::JoinSet};
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::{Layer, layer::SubscriberExt, util::SubscriberInitExt};
 
-fn tui_header(runtime: &Runtime, width: u16) -> String {
+fn tui_header(runtime: &Runtime, width: u16) -> proxelar::interface::tui::Text<'static> {
     use proxelar::interface::format_size;
+    use proxelar::interface::tui::{Color, Line, Span, Style, Text};
     // These are in-memory totals maintained by publication, pruning and archive
     // discovery. Rendering never takes a database lock or touches the disk.
     let (bytes, bodies) = runtime.cache.totals();
@@ -58,23 +59,71 @@ fn tui_header(runtime: &Runtime, width: u16) -> String {
             if archives == 1 { "file" } else { "files" }
         ),
     ];
-    if width < 140 {
-        return format!(
-            "+-------+  {}\n| [___] |  {}\n+-------+  {}\n           {}",
-            stats[0], stats[1], stats[2], stats[3]
-        );
+    let red = Style::default().fg(Color::Rgb(235, 80, 80));
+    let credit = Style::default().fg(Color::Rgb(102, 190, 195));
+    if width < 120 {
+        return Text::from(vec![
+            Line::from(vec![
+                Span::styled("ARCHIVEBOX PROXY", red),
+                Span::raw("  ·  Powered by Proxelar"),
+            ]),
+            Line::from(stats[1].clone()),
+            Line::from(stats[2].clone()),
+            Line::from(stats[3].clone()),
+        ]);
     }
-    const LOGO: &str = r#" █████╗ ██████╗  ██████╗██╗  ██╗██╗██╗   ██╗███████╗ ██████╗  ██████╗ ██╗  ██╗
-██╔══██╗██╔══██╗██╔════╝██║  ██║██║██║   ██║██╔════╝ ██╔══██╗██╔═══██╗╚██╗██╔╝
-███████║██████╔╝██║     ███████║██║██║   ██║█████╗   ██████╔╝██║   ██║ ╚███╔╝
-██╔══██║██╔══██╗██║     ██╔══██║██║╚██╗ ██╔╝██╔══╝   ██╔══██╗██║   ██║ ██╔██╗
-██║  ██║██║  ██║╚██████╗██║  ██║██║ ╚████╔╝ ███████╗ ██████╔╝╚██████╔╝██╔╝ ██╗
-╚═╝  ╚═╝╚═╝  ╚═╝ ╚═════╝╚═╝  ╚═╝╚═╝  ╚═══╝  ╚══════╝ ╚═════╝  ╚═════╝ ╚═╝  ╚═╝"#;
-    LOGO.lines()
-        .enumerate()
-        .map(|(i, line)| format!("{line:<82} {}", stats.get(i).map_or("", String::as_str)))
-        .collect::<Vec<_>>()
-        .join("\n")
+    const LOGO: [&str; 5] = [
+        " ██  ███   ███ █  █ ███ █  █ ████ ███   ██  █  █    ███  ███   ██  █  █ █  █",
+        "█  █ █  █ █    █  █  █  █  █ █    █  █ █  █ █  █    █  █ █  █ █  █ █  █ █  █",
+        "████ ███  █    ████  █  █  █ ███  ███  █  █  ██     ███  ███  █  █  ██   ██ ",
+        "█  █ █ █  █    █  █  █  █  █ █    █  █ █  █ █  █    █    █ █  █  █ █  █  █  ",
+        "█  █ █  █  ███ █  █ ███  ██  ████ ███   ██  █  █    █    █  █  ██  █  █  █  ",
+    ];
+    const PROXELAR: [&str; 4] = [
+        "Powered by",
+        r" _  _   _       _       _  _ ",
+        r"|_)|_) / \ \/ |_ |   /_\|_)",
+        r"|  | \ \_/ /\ |_ |__ | || \",
+    ];
+    // Proxelar assets/logo.png, MIT (see patches/Proxelar.LICENSE-MIT).
+    // Precomputed pixels avoid an image decoder or filesystem
+    // work during rendering. Half blocks show two pixel rows per terminal row.
+    const PIXELS: &[u8; 288] = include_bytes!("proxelar-logo.rgb");
+    let left_width = usize::from(width).saturating_sub(32);
+    let mut lines = Vec::with_capacity(8);
+    for row in 0..8 {
+        let left = if row < 5 {
+            LOGO[row].to_string()
+        } else {
+            stats[row - 4].clone()
+        };
+        let padding = left_width.saturating_sub(left.chars().count());
+        let mut spans = vec![
+            Span::styled(left, if row < 5 { red } else { Style::default() }),
+            Span::raw(" ".repeat(padding)),
+        ];
+        if row < 4 {
+            spans.push(Span::styled(PROXELAR[row], credit));
+        } else {
+            spans.push(Span::raw("        "));
+            for column in 0..12 {
+                let top = ((row - 4) * 24 + column) * 3;
+                let bottom = top + 36;
+                spans.push(Span::styled(
+                    "▀",
+                    Style::default()
+                        .fg(Color::Rgb(PIXELS[top], PIXELS[top + 1], PIXELS[top + 2]))
+                        .bg(Color::Rgb(
+                            PIXELS[bottom],
+                            PIXELS[bottom + 1],
+                            PIXELS[bottom + 2],
+                        )),
+                ));
+            }
+        }
+        lines.push(Line::from(spans));
+    }
+    Text::from(lines)
 }
 
 struct Log {
