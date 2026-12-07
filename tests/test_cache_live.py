@@ -5,9 +5,70 @@ import sqlite3
 import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from threading import Thread
 
 import pytest
 from test_proxy_live import Proxy
+
+
+def test_cache_respect_headers_filter_refreshes_old_metadata_only(tmp_path):
+    versions = {"/simple/abxpkg/": "old-index", "/packages/wheel": "old-wheel"}
+
+    class Origin(BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = versions[self.path].encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "public, max-age=600")
+            self.send_header("Age", "660" if body.startswith(b"old") else "0")
+            self.end_headers()
+            self.wfile.write(body)
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Origin) as server:
+        worker = Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        try:
+            origin = f"http://127.0.0.1:{server.server_port}"
+            index = origin + "/simple/abxpkg/"
+            wheel = origin + "/packages/wheel"
+            hit = b"x-archivebox-proxy-cache: HIT"
+            data = tmp_path / "cache"
+            args = ("--no-record", "--no-replay", "--cache-ttl", "259200")
+            proxy = Proxy(data, *args)
+            try:
+                for url, body in ((index, b"old-index"), (wheel, b"old-wheel")):
+                    assert proxy.fetch(url)[1] == body
+                    proxy.wait_stored(url)
+                    assert hit in proxy.fetch(url)[0]
+            finally:
+                proxy.close()
+
+            versions.update(
+                {"/simple/abxpkg/": "new-index", "/packages/wheel": "new-wheel"}
+            )
+            rules = tmp_path / "rules.json"
+            rules.write_text(
+                json.dumps(
+                    {
+                        "cache_respect_headers_filter": f"url_prefix:{origin}/simple/",
+                    }
+                )
+            )
+            proxy = Proxy(data, *args, "--rules", str(rules))
+            try:
+                fields, body = proxy.fetch(index)
+                assert body == b"new-index" and hit not in fields
+                proxy.wait_stored(index)
+                fields, body = proxy.fetch(index)
+                assert body == b"new-index" and hit in fields
+                fields, body = proxy.fetch(wheel)
+                assert body == b"old-wheel" and hit in fields
+            finally:
+                proxy.close()
+        finally:
+            server.shutdown()
+            worker.join()
 
 
 def test_shared_cache_keeps_request_headers_and_coalesces_cold_posts(tmp_path):

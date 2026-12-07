@@ -122,6 +122,15 @@ impl Runtime {
         Ok(filter.matches(request, Some(&response), false))
     }
 
+    fn respects_cache_headers(&self, request: &ProxiedRequest) -> bool {
+        self.args.cache_respect_headers
+            || self
+                .args
+                .cache_respect_headers_filter
+                .as_ref()
+                .is_some_and(|filter| filter.matches(request, None, false))
+    }
+
     pub async fn intercept(
         self: Arc<Self>,
         worker: bool,
@@ -141,7 +150,7 @@ impl Runtime {
                     &cache::fingerprint(
                         &request,
                         &self.args.cache_key_headers,
-                        self.args.cache_respect_headers,
+                        self.respects_cache_headers(&request),
                     ),
                     (worker, id),
                     Outcome::Block(503),
@@ -160,13 +169,16 @@ impl Runtime {
         let cache = self.cache.clone();
         let key = key.to_owned();
         let method = request.method().to_string();
-        let hit =
-            tokio::task::spawn_blocking(move || cache.get(&key, historical, &method)).await??;
+        let respect_headers = self.respects_cache_headers(request);
+        let hit = tokio::task::spawn_blocking(move || {
+            cache.get_with_policy(&key, historical, &method, respect_headers)
+        })
+        .await??;
         if let Some(hit) = hit
             && self.cache_matches(request, hit.status, &hit.headers, hit.size)?
         {
             if !historical
-                && !self.args.cache_respect_headers
+                && !respect_headers
                 && cache::redirect_expiry(&hit.headers, cache::epoch(), hit.status)
                     <= cache::epoch()
                 && !self.redirect_target_cached(request, &hit).await?
@@ -220,10 +232,14 @@ impl Runtime {
             Bytes::new(),
             request.time(),
         );
-        let key = cache::fingerprint(&target, &self.args.cache_key_headers, false);
+        let respect_headers = self.respects_cache_headers(&target);
+        let key = cache::fingerprint(&target, &self.args.cache_key_headers, respect_headers);
         let method = target.method().to_string();
         let cache = self.cache.clone();
-        let hit = tokio::task::spawn_blocking(move || cache.get(&key, false, &method)).await??;
+        let hit = tokio::task::spawn_blocking(move || {
+            cache.get_with_policy(&key, false, &method, respect_headers)
+        })
+        .await??;
         match hit {
             Some(hit) if (200..300).contains(&hit.status) => {
                 self.cache_matches(&target, hit.status, &hit.headers, hit.size)
@@ -290,11 +306,8 @@ impl Runtime {
                 InterceptDecision::Forward
             });
         }
-        let key = cache::fingerprint(
-            request,
-            &self.args.cache_key_headers,
-            self.args.cache_respect_headers,
-        );
+        let respect_headers = self.respects_cache_headers(request);
+        let key = cache::fingerprint(request, &self.args.cache_key_headers, respect_headers);
         if self.args.cache && policy != "record" {
             let hit = self
                 .get(&key, matches!(policy, "replay" | "offline"), request)
@@ -332,8 +345,15 @@ impl Runtime {
                         let key = key.clone();
                         let method = method.to_owned();
                         tokio::task::spawn_blocking(move || -> Result<Option<Replay>> {
-                            cache.put(&key, status, &fields, &mut file, &method)?;
-                            cache.get(&key, false, &method)
+                            cache.put_with_policy(
+                                &key,
+                                status,
+                                &fields,
+                                &mut file,
+                                &method,
+                                respect_headers,
+                            )?;
+                            cache.get_with_policy(&key, false, &method, respect_headers)
                         })
                         .await??
                     } else {
@@ -428,11 +448,9 @@ impl Runtime {
                 body_file,
                 cancelled,
             } => {
-                let key = cache::fingerprint(
-                    &request,
-                    &self.args.cache_key_headers,
-                    self.args.cache_respect_headers,
-                );
+                let respect_headers = self.respects_cache_headers(&request);
+                let key =
+                    cache::fingerprint(&request, &self.args.cache_key_headers, respect_headers);
                 let owner = (worker, id);
                 let source = if worker { "worker" } else { "visitor" };
                 let method = request.method().as_str();
@@ -490,7 +508,14 @@ impl Runtime {
                         let stored = tokio::task::spawn_blocking(move || -> Result<bool> {
                             let mut file = file.try_clone()?;
                             file.rewind()?;
-                            cache.put(&key, status, &fields, &mut file, &method)
+                            cache.put_with_policy(
+                                &key,
+                                status,
+                                &fields,
+                                &mut file,
+                                &method,
+                                respect_headers,
+                            )
                         })
                         .await??;
                         tracing::info!(

@@ -456,7 +456,18 @@ impl Cache {
         })
     }
 
+    #[cfg(test)]
     pub fn get(&self, key: &str, historical: bool, method: &str) -> Result<Option<Replay>> {
+        self.get_with_policy(key, historical, method, self.respect_headers)
+    }
+
+    pub fn get_with_policy(
+        &self,
+        key: &str,
+        historical: bool,
+        method: &str,
+        respect_headers: bool,
+    ) -> Result<Option<Replay>> {
         // Bodies are immutable: open either retains the complete inode or fails
         // after eviction. Neither case needs the publication/cleanup mutex.
         let row: Option<(String, u16, String, i64, f64)> = self
@@ -476,14 +487,13 @@ impl Cache {
         let fields: Vec<(String, String)> = serde_json::from_str(&raw)?;
         // Restrictions also apply to force-cached rows after an operator enables
         // respect-headers. Offline/replay may ignore age, never user isolation.
-        if self.respect_headers && cache_restricted(&fields) {
+        if respect_headers && cache_restricted(&fields) {
             return Ok(None);
         }
         let now = epoch();
         if !historical
             && (expires <= now
-                || self.respect_headers
-                    && expiry(&fields, now, self.ttl, self.respect_headers, status) <= now)
+                || respect_headers && expiry(&fields, now, self.ttl, true, status) <= now)
         {
             return Ok(None);
         }
@@ -530,6 +540,7 @@ impl Cache {
         Ok(file)
     }
 
+    #[cfg(test)]
     pub fn put(
         &self,
         key: &str,
@@ -538,8 +549,20 @@ impl Cache {
         payload: &mut File,
         method: &str,
     ) -> Result<bool> {
+        self.put_with_policy(key, status, fields, payload, method, self.respect_headers)
+    }
+
+    pub fn put_with_policy(
+        &self,
+        key: &str,
+        status: u16,
+        fields: &[(String, String)],
+        payload: &mut File,
+        method: &str,
+        respect_headers: bool,
+    ) -> Result<bool> {
         let size = payload.metadata()?.len();
-        let Some(expires) = self.accept(status, fields, size, method) else {
+        let Some(expires) = self.accept(status, fields, size, method, respect_headers) else {
             return Ok(false);
         };
         let mut staged = self.stage()?;
@@ -581,7 +604,7 @@ impl Cache {
         }
         payload.flush()?;
         let size = payload.as_file().metadata()?.len();
-        let Some(expires) = self.accept(status, fields, size, method) else {
+        let Some(expires) = self.accept(status, fields, size, method, self.respect_headers) else {
             return Ok(false);
         };
         payload.as_file_mut().rewind()?;
@@ -600,13 +623,14 @@ impl Cache {
         fields: &[(String, String)],
         size: u64,
         method: &str,
+        respect_headers: bool,
     ) -> Option<f64> {
         if status < 200 || status == 304 || !complete_response(status, fields, size, method) {
             return None;
         }
         let now = epoch();
-        let expires = expiry(fields, now, self.ttl, self.respect_headers, status);
-        (!self.respect_headers || expires > now).then_some(expires)
+        let expires = expiry(fields, now, self.ttl, respect_headers, status);
+        (!respect_headers || expires > now).then_some(expires)
     }
 
     #[allow(clippy::too_many_arguments)]

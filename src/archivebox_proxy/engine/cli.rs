@@ -16,6 +16,7 @@ struct RulesFile {
     #[serde(flatten)]
     routes: RouteRules,
     cache_filter: Option<String>,
+    cache_respect_headers_filter: Option<String>,
 }
 
 #[derive(Debug)]
@@ -45,6 +46,7 @@ pub struct Args {
     pub cache_exclude: Option<regex::Regex>,
     pub route_rules: Option<Arc<RouteRules>>,
     pub cache_filter: Option<FlowFilter>,
+    pub cache_respect_headers_filter: Option<FlowFilter>,
     pub hook: Vec<Vec<String>>,
     pub exec: Vec<String>,
     pub archivebox_command: Vec<String>,
@@ -441,6 +443,11 @@ impl Args {
                 .map(|expression| FlowFilter::parse_http_metadata(&expression))
                 .transpose()
                 .context("--rules cache_filter")?,
+            cache_respect_headers_filter: rules
+                .cache_respect_headers_filter
+                .map(|expression| FlowFilter::parse_http_metadata(&expression))
+                .transpose()
+                .context("--rules cache_respect_headers_filter")?,
             hook,
             exec: value("exec")
                 .map(|command| argv(&command))
