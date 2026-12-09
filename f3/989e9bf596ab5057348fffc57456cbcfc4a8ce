@@ -1,0 +1,14 @@
+src/archivebox_proxy/engine/patches/proxelar.http1-pool.patch
+  h_923c208e183a7b 2,5,9-10,21-57,61-62,66-69,74-75,78-101,105,113,116-120,122,158-159,163-196,198-203,207,219-232,238,242-245,247-271,278-448
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "f3989e9bf596ab5057348fffc57456cbcfc4a8ce",
+  "prompts": {},
+  "humans": {
+    "h_923c208e183a7b": {
+      "author": "Nick Sweeting <git@sweeting.me>"
+    }
+  }
+}
