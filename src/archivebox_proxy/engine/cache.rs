@@ -3,7 +3,7 @@ use anyhow::{Context, Result, bail};
 use jiff::{civil::DateTime, fmt::temporal::Pieces, tz::TimeZone};
 use proxyapi_models::{HeaderBlock, ProxiedRequest};
 use regex::Regex;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params, types::ToSqlOutput};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
@@ -701,58 +701,121 @@ impl Cache {
             }
             tx.commit()?;
         }
-        let rows: Vec<(String, String, i64)> = {
-            // Sorting a large cache can take seconds under load. A separate WAL
-            // reader keeps that scan off the mutex used by request lookups and
-            // publication. Eviction already accepts an approximate snapshot.
+        // The cache and its working set must share the configured storage, not
+        // SQLite's system temp directory, which may be a RAM-backed filesystem.
+        // The staged-file lifecycle also lets an interrupted prune be reclaimed.
+        let staged = self.stage()?;
+        // The staging file already has exclusive ownership. In particular,
+        // Darwin would conflict with a second SQLite lock on the same inode.
+        let mut scratch = Connection::open_with_flags_and_vfs(
+            staged.path(),
+            rusqlite::OpenFlags::default(),
+            "unix-none",
+        )?;
+        scratch.execute_batch(
+            "PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF;
+             PRAGMA cache_size=-2048; PRAGMA mmap_size=0;
+             CREATE TABLE ordered (
+                 used_is_null INTEGER, used, ordinal INTEGER, key TEXT, filename TEXT, size INTEGER,
+                 PRIMARY KEY (used_is_null,used DESC,ordinal)
+             ) WITHOUT ROWID;
+             CREATE TABLE kept (filename TEXT PRIMARY KEY) WITHOUT ROWID;
+             CREATE TABLE evicted (key TEXT);",
+        )?;
+        {
+            // Finish the WAL snapshot before validating any body files. The
+            // scratch key replaces the in-memory sort; equal timestamps keep
+            // the table scan order and NULL timestamps still sort last.
             let db = Connection::open_with_flags(
                 self.root.join("cache.sqlite3"),
                 rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
             )?;
-            let mut statement =
-                db.prepare("SELECT key,filename,size FROM responses ORDER BY used DESC")?;
-            statement
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-                .collect::<rusqlite::Result<_>>()?
-        };
-        let mut kept = HashSet::new();
-        let mut used = 0u64;
-        let mut remove = Vec::new();
-        for (key, name, size) in rows {
-            let size = u64::try_from(size).context("Invalid cached body size")?;
-            let extra = if kept.contains(&name) { 0 } else { size };
-            if !self
-                .blobs
-                .join(&name)
-                .metadata()
-                .is_ok_and(|m| m.is_file() && m.len() == size)
-                || used.saturating_add(extra) > self.max_bytes
+            let mut select = db.prepare(
+                "SELECT used IS NULL,coalesce(used,0),rowid,key,filename,size
+                 FROM responses ORDER BY rowid",
+            )?;
+            let tx = scratch.transaction()?;
             {
-                remove.push(key);
-            } else {
-                kept.insert(name);
-                used += extra;
+                let mut rows = select.query([])?;
+                let mut insert = tx.prepare("INSERT INTO ordered VALUES (?,?,?,?,?,?)")?;
+                while let Some(row) = rows.next()? {
+                    insert.execute(params![
+                        row.get::<_, bool>(0)?,
+                        ToSqlOutput::Borrowed(row.get_ref(1)?),
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, i64>(5)?,
+                    ])?;
+                }
             }
+            tx.commit()?;
+        }
+        let mut used = 0u64;
+        let mut bodies = 0u64;
+        {
+            let tx = scratch.transaction()?;
+            {
+                let mut select = tx.prepare(
+                    "SELECT key,filename,size FROM ordered ORDER BY used_is_null,used DESC,ordinal",
+                )?;
+                let mut rows = select.query([])?;
+                let mut contains = tx.prepare("SELECT 1 FROM kept WHERE filename=?")?;
+                let mut keep = tx.prepare("INSERT INTO kept VALUES (?)")?;
+                let mut evict = tx.prepare("INSERT INTO evicted VALUES (?)")?;
+                while let Some(row) = rows.next()? {
+                    let key: String = row.get(0)?;
+                    let name: String = row.get(1)?;
+                    let size =
+                        u64::try_from(row.get::<_, i64>(2)?).context("Invalid cached body size")?;
+                    let kept = contains.exists([&name])?;
+                    let extra = if kept { 0 } else { size };
+                    if !self
+                        .blobs
+                        .join(&name)
+                        .metadata()
+                        .is_ok_and(|m| m.is_file() && m.len() == size)
+                        || used.saturating_add(extra) > self.max_bytes
+                    {
+                        evict.execute([key])?;
+                    } else if !kept {
+                        keep.execute([name])?;
+                        used += extra;
+                        bodies += 1;
+                    }
+                }
+            }
+            tx.commit()?;
         }
         {
+            let mut select = scratch.prepare("SELECT key FROM evicted ORDER BY rowid")?;
+            let mut rows = select.query([])?;
             let mut db = self.db.lock().unwrap_or_else(|e| e.into_inner());
             let tx = db.transaction()?;
-            for key in remove {
-                tx.execute("DELETE FROM responses WHERE key=?", [key])?;
+            {
+                let mut delete = tx.prepare("DELETE FROM responses WHERE key=?")?;
+                while let Some(row) = rows.next()? {
+                    delete.execute([ToSqlOutput::Borrowed(row.get_ref(0)?)])?;
+                }
             }
             tx.commit()?;
         }
         self.bytes.store(used, Ordering::Relaxed);
-        self.bodies.store(kept.len() as u64, Ordering::Relaxed);
-        // Approximate snapshots may evict a concurrent publication. Keep only
-        // each unlink locked, never the full scan or any disk read/write.
-        for entry in fs::read_dir(&self.blobs)? {
-            let path = entry?.path();
-            let _files = self.files.lock().unwrap_or_else(|e| e.into_inner());
-            if !kept.contains(&path.file_name().unwrap().to_string_lossy().into_owned()) {
-                remove_missing_ok(&path)?;
+        self.bodies.store(bodies, Ordering::Relaxed);
+        {
+            let mut contains = scratch.prepare("SELECT 1 FROM kept WHERE filename=?")?;
+            // Approximate snapshots may evict a concurrent publication. Keep
+            // the scratch lookup outside the existing per-unlink lock.
+            for entry in fs::read_dir(&self.blobs)? {
+                let path = entry?.path();
+                if !contains.exists([path.file_name().unwrap().to_string_lossy().as_ref()])? {
+                    let _files = self.files.lock().unwrap_or_else(|e| e.into_inner());
+                    remove_missing_ok(&path)?;
+                }
             }
         }
+        drop(scratch);
+        drop(staged);
         for entry in fs::read_dir(&self.root)? {
             let path = entry?.path();
             if !path

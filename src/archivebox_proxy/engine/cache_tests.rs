@@ -148,6 +148,74 @@ fn opened_replay_survives_eviction() {
 }
 
 #[test]
+fn prune_keeps_recent_valid_unique_bytes_within_capacity() {
+    let tmp = tempfile::tempdir().unwrap();
+    let c = cache(tmp.path(), 12);
+    let fixture = fs::read(svg()).unwrap();
+    let save_blob = |start: usize, size: usize| {
+        let bytes = &fixture[start..start + size];
+        let name = hex::encode(Sha256::digest(bytes));
+        fs::write(c.blobs.join(&name), bytes).unwrap();
+        name
+    };
+    let oversized = save_blob(0, 13);
+    let expired = save_blob(14, 5);
+    let first_tie = save_blob(19, 4);
+    let second_tie = save_blob(23, 4);
+    let small = save_blob(27, 3);
+    let orphan = save_blob(30, 2);
+    let too_late = save_blob(32, 1);
+    let open_replay = File::open(c.blobs.join(&second_tie)).unwrap();
+    {
+        let db = c.db.lock().unwrap();
+        let now = epoch();
+        for (key, name, size, used, expires) in [
+            ("oversized", &oversized, 13, Some(6.0), now + DAY),
+            ("expired", &expired, 5, Some(5.0), now - DAY),
+            ("z-first-tie", &first_tie, 4, Some(4.0), now + DAY),
+            ("a-second-tie", &second_tie, 4, Some(4.0), now + DAY),
+            ("wrong-size", &expired, 6, Some(3.0), now + DAY),
+            ("missing", &"a".repeat(64), 1, Some(2.0), now + DAY),
+            ("small", &small, 3, Some(1.0), now + DAY),
+            ("duplicate", &expired, 5, None, now + DAY),
+            ("too-late", &too_late, 1, None, now + DAY),
+        ] {
+            db.execute(
+                "INSERT INTO responses VALUES (?,?,200,'[]',?,?,?)",
+                params![key, name, size, expires, used],
+            )
+            .unwrap();
+        }
+    }
+    c.prune().unwrap();
+    assert_eq!(c.totals(), (12, 3));
+    let db = c.db.lock().unwrap();
+    let mut query = db
+        .prepare("SELECT key FROM responses ORDER BY key")
+        .unwrap();
+    let keys = query
+        .query_map([], |row| row.get::<_, String>(0))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(keys, ["duplicate", "expired", "small", "z-first-tie"]);
+    drop(query);
+    drop(db);
+    assert!(c.blobs.join(&first_tie).is_file());
+    assert!(c.blobs.join(&expired).is_file());
+    assert!(c.blobs.join(&small).is_file());
+    for name in [oversized, second_tie, orphan, too_late] {
+        assert!(!c.blobs.join(name).exists());
+    }
+    let mut already_open = Vec::new();
+    (&open_replay).read_to_end(&mut already_open).unwrap();
+    assert_eq!(already_open, fixture[23..27]);
+    assert!(c.get("expired", false, "GET").unwrap().is_none());
+    assert!(c.get("expired", true, "GET").unwrap().is_some());
+    assert!(staged_paths(&c).is_empty());
+}
+
+#[test]
 fn replay_reads_committed_rows_while_metadata_writer_is_busy() {
     let tmp = tempfile::tempdir().unwrap();
     let c = cache(tmp.path(), 50 << 30);
