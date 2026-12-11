@@ -1,6 +1,15 @@
+diff --git a/proxyapi/src/handler.rs b/proxyapi/src/handler.rs
+index 921b588..758b34a 100644
 --- a/proxyapi/src/handler.rs
 +++ b/proxyapi/src/handler.rs
-@@ -360,6 +360,11 @@
+@@ -367,20 +367,25 @@ pub(crate) fn proxy_error_headers(error: &impl std::fmt::Display) -> http::Heade
+ /// rules, Lua short-circuits and blocked interceptions) use these directly, so
+ /// a mocked error looks like the origin's.
+ fn response_parts(
+     status: http::StatusCode,
+     headers: http::HeaderMap,
+     body: Bytes,
+ ) -> (http::response::Parts, Bytes) {
      let mut builder = Response::builder().status(status);
      if let Some(response_headers) = builder.headers_mut() {
          *response_headers = headers;
@@ -10,9 +19,23 @@
 +            response_headers.insert("x-archivebox-proxy-cache", http::HeaderValue::from_static("ERROR"));
 +        }
      }
-
+ 
      builder
-@@ -567,10 +572,17 @@
+         .body(body)
+         .expect("synthetic response components should be valid")
+         .into_parts()
+ }
+ 
+ /// Build the parts of a response the proxy generates itself. An error status
+ /// is marked with `x-proxelar-proxy-error`.
+@@ -599,24 +604,31 @@ impl Drop for CapturingHandler {
+             );
+         }
+         let Some(request) = self.take_captured_request() else {
+             return;
+         };
+         // Reached when the exchange is dropped before a response took ownership
+         // of the request: a client cancel (an HTTP/2 RST_STREAM drops the service
          // future even while it awaits the origin's headers) or an error path that
          // returns without a response. Normal response and WebSocket paths take
          // the request out first, so they never get here.
@@ -31,3 +54,10 @@
              Bytes::new(),
              BodyMetadata {
                  truncated: true,
+                 total_seen: 0,
+             },
+             now_millis(),
+         );
+         send_request_complete(&self.event_tx, id, request, response, true, None);
+     }
+ }

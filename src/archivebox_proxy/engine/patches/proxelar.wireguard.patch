@@ -1,6 +1,15 @@
+diff --git a/proxyapi/src/proxy/forward.rs b/proxyapi/src/proxy/forward.rs
+index ad797f7..c57097a 100644
 --- a/proxyapi/src/proxy/forward.rs
 +++ b/proxyapi/src/proxy/forward.rs
-@@ -620,14 +620,39 @@
+@@ -613,28 +613,53 @@ pub(super) async fn handle_captured_stream<I, H>(
+                     context,
+                     listen_addr,
+                 )
+                 .await
+             };
+             if let Err(error) = result {
+                 tracing::debug!("Captured HTTP connection failed: {error}");
              }
          }
          StreamProtocol::Tls => {
@@ -42,3 +51,10 @@
                  Ok(stream) => stream,
                  Err(error) => {
                      tracing::debug!("Captured TLS handshake failed: {error}");
+                     return;
+                 }
+             };
+             let h2 = stream.get_ref().1.alpn_protocol() == Some(b"h2".as_slice());
+             let result = if h2 {
+                 serve_stream(
+                     stream,

@@ -1,10 +1,39 @@
+diff --git a/proxelar-cli/src/interface/format_size.rs b/proxelar-cli/src/interface/format_size.rs
+index ff77db8..ceeb1f0 100644
+--- a/proxelar-cli/src/interface/format_size.rs
++++ b/proxelar-cli/src/interface/format_size.rs
+@@ -1,10 +1,10 @@
+ /// Format a byte count as a human-readable size string (e.g. `"1.5KB"`).
+-pub(crate) fn format_size(bytes: usize) -> String {
++pub fn format_size(bytes: usize) -> String {
+     if bytes < 1024 {
+         format!("{bytes}B")
+     } else if bytes < 1024 * 1024 {
+         format!("{:.1}KB", bytes as f64 / 1024.0)
+     } else {
+         format!("{:.1}MB", bytes as f64 / (1024.0 * 1024.0))
+     }
+ }
+diff --git a/proxelar-cli/src/interface/tui/mod.rs b/proxelar-cli/src/interface/tui/mod.rs
+index 0c2f892..13a6c74 100644
 --- a/proxelar-cli/src/interface/tui/mod.rs
 +++ b/proxelar-cli/src/interface/tui/mod.rs
-@@ -11,6 +11,11 @@
+@@ -1,23 +1,28 @@
+ mod handler;
+ mod state;
+ mod ui;
+ 
++pub use crate::interface::format_size;
+ use crossterm::{
+     event::{Event, EventStream},
+     execute,
+-    terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
++    terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
+ };
+ use futures::StreamExt as _;
  use proxyapi::{InterceptConfig, ProxyEvent};
  use proxyapi_models::ProxiedRequest;
  use ratatui::prelude::*;
-+// Embedders use the same styled text types as the terminal renderer.
 +pub use ratatui::{
 +    style::{Color, Style},
 +    text::{Line, Span, Text},
@@ -12,15 +41,30 @@
  use std::io;
  use std::sync::Arc;
  use tokio::sync::mpsc;
-@@ -32,6 +37,34 @@
+ use tokio_util::sync::CancellationToken;
+ 
+ use crate::theme::Theme;
+ use crate::wireguard_setup::WireGuardSetup;
+ use handler::handle_key_event;
+ use state::AppState;
+ use ui::draw;
+@@ -25,51 +30,107 @@ use ui::draw;
+ /// Guard that restores the terminal on drop, even during panics.
+ struct RawModeGuard;
+ 
+ impl Drop for RawModeGuard {
+     fn drop(&mut self) {
+         let _ = disable_raw_mode();
+         let _ = execute!(io::stdout(), LeaveAlternateScreen);
      }
  }
-
-+/// Presentation settings for applications embedding the existing traffic inspector.
-+/// Only visible rows invoke the column formatter; bodies remain in their capture files.
+ 
++type HeaderRenderer = Arc<dyn Fn(u16) -> Text<'static> + Send + Sync>;
++
++/// Presentation settings for applications embedding the traffic inspector.
 +pub struct TuiConfig {
 +    pub title: String,
-+    pub header: Option<Arc<dyn Fn(u16) -> Text<'static> + Send + Sync>>,
++    pub header: Option<HeaderRenderer>,
 +    pub theme: Theme,
 +    pub response_column: Option<ResponseColumn>,
 +    pub response_size_suffix: Option<fn(&proxyapi_models::ProxiedResponse) -> &'static str>,
@@ -44,13 +88,23 @@
 +    }
 +}
 +
+ /// Display traffic from a running proxy and handle interactive interception and replay.
+ ///
+ /// Uses the same channels and shared interception state as [`proxyapi::ProxyConfig`].
+ /// Returns when the user quits, the event channel closes, or `cancel` is cancelled.
+ /// The caller then shuts down its proxy. Terminal state is restored on return.
+ ///
+ /// # Errors
+ /// Returns terminal setup, input, or rendering errors to the application.
  pub async fn run(
-     event_rx: mpsc::Receiver<ProxyEvent>,
+-    mut event_rx: mpsc::Receiver<ProxyEvent>,
++    event_rx: mpsc::Receiver<ProxyEvent>,
      intercept: Arc<InterceptConfig>,
-@@ -40,13 +73,35 @@
+     replay_tx: mpsc::Sender<ProxiedRequest>,
+     wireguard_setup: Option<Arc<WireGuardSetup>>,
      cancel: CancellationToken,
      theme: Theme,
- ) {
++) -> io::Result<()> {
 +    run_with_config(
 +        event_rx,
 +        intercept,
@@ -62,40 +116,26 @@
 +            ..TuiConfig::default()
 +        },
 +    )
-+    .await;
++    .await
 +}
 +
 +pub async fn run_with_config(
-+    event_rx: mpsc::Receiver<ProxyEvent>,
++    mut event_rx: mpsc::Receiver<ProxyEvent>,
 +    intercept: Arc<InterceptConfig>,
 +    replay_tx: mpsc::Sender<ProxiedRequest>,
 +    wireguard_setup: Option<Arc<WireGuardSetup>>,
 +    cancel: CancellationToken,
 +    config: TuiConfig,
-+) {
-     if let Err(e) = run_inner(
-         event_rx,
-         intercept,
-         replay_tx,
-         wireguard_setup,
-         cancel,
--        theme,
-+        config,
-     )
-     .await
-     {
-@@ -60,7 +115,7 @@
-     replay_tx: mpsc::Sender<ProxiedRequest>,
-     wireguard_setup: Option<Arc<WireGuardSetup>>,
-     cancel: CancellationToken,
--    theme: Theme,
-+    config: TuiConfig,
- ) -> Result<(), Box<dyn std::error::Error>> {
+ ) -> io::Result<()> {
      enable_raw_mode()?;
      let _guard = RawModeGuard;
-@@ -72,11 +127,16 @@
+ 
+     let mut stdout = io::stdout();
+     execute!(stdout, EnterAlternateScreen)?;
+ 
+     let backend = CrosstermBackend::new(stdout);
      let mut terminal = Terminal::new(backend)?;
-
+ 
      let mut state = AppState::new();
 -    state.theme = theme;
 +    state.theme = config.theme;
@@ -108,36 +148,81 @@
      render_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
      let mut dirty = true;
 +    let mut header_updated = std::time::Instant::now();
-
+ 
      loop {
          tokio::select! {
-@@ -100,6 +160,12 @@
+             proxy_event = event_rx.recv() => match proxy_event {
+                 Some(proxy_event) => {
+                     state.add_event(proxy_event);
+                     dirty = true;
+                 }
+                 None => break,
+             },
+@@ -79,20 +140,27 @@ pub async fn run(
+                         break;
+                     }
+                     dirty = true;
+                 }
+                 Some(Ok(Event::Resize(_, _))) => dirty = true,
+                 Some(Ok(_)) => {}
+                 Some(Err(error)) => return Err(error),
                  None => break,
              },
              _ = render_interval.tick() => {
-+                // Reuse the existing render timer for in-memory header counters.
-+                // Embedders without a header retain the event-only redraw behavior.
-+                if state.header.is_some() && header_updated.elapsed() >= std::time::Duration::from_secs(1) {
++                // Use the normal render timer for counters without waking a separate task.
++                if state.header.is_some()
++                    && header_updated.elapsed() >= std::time::Duration::from_secs(1)
++                {
 +                    dirty = true;
 +                    header_updated = std::time::Instant::now();
 +                }
                  if dirty {
                      terminal.draw(|frame| draw(frame, &mut state, wireguard_setup.as_deref()))?;
                      dirty = false;
+                 }
+             },
+             () = cancel.cancelled() => break,
+         }
+     }
+ 
+     // RawModeGuard handles cleanup on drop
+diff --git a/proxelar-cli/src/interface/tui/state.rs b/proxelar-cli/src/interface/tui/state.rs
+index 0ea6bd0..1d3631d 100644
 --- a/proxelar-cli/src/interface/tui/state.rs
 +++ b/proxelar-cli/src/interface/tui/state.rs
-@@ -269,6 +269,10 @@
+@@ -263,20 +263,24 @@ pub struct AppState {
+     pub filter_input: String,
+     pub filter_mode: bool,
+     /// Mirrors `InterceptConfig::is_enabled()` for rendering without locking.
+     pub intercept_enabled: bool,
+     pub edit_session: Option<EditSession>,
+     pub show_help: bool,
+     pub detail_scroll: usize,
      /// When true, `detail_scroll` auto-tracks the latest WS frame (tail -f behaviour).
      pub frames_follow: bool,
      pub theme: Theme,
 +    pub title: String,
-+    pub header: Option<std::sync::Arc<dyn Fn(u16) -> ratatui::text::Text<'static> + Send + Sync>>,
++    pub header: Option<super::HeaderRenderer>,
 +    pub response_column: Option<super::ResponseColumn>,
 +    pub response_size_suffix: Option<fn(&proxyapi_models::ProxiedResponse) -> &'static str>,
  }
-
+ 
  pub(crate) fn matches_filter(entry: &FlowEntry, filter: Option<&str>) -> bool {
-@@ -319,6 +323,10 @@
+     let Some(filter) = filter else {
+         return true;
+     };
+     let raw_filter = filter.to_ascii_lowercase();
+     let Ok(filter) = FlowFilter::parse(filter) else {
+         return false;
+     };
+@@ -313,20 +317,24 @@ impl AppState {
+             detail_tab: DetailTab::Request,
+             filter: None,
+             filter_input: String::new(),
+             filter_mode: false,
+             intercept_enabled: false,
+             edit_session: None,
+             show_help: false,
              detail_scroll: 0,
              frames_follow: true,
              theme: Theme::default(),
@@ -147,15 +232,29 @@
 +            response_size_suffix: None,
          }
      }
-
+ 
+     pub fn add_event(&mut self, event: ProxyEvent) {
+         match event {
+             ProxyEvent::RequestIntercepted { id, request } => {
+                 self.entries.push_back(FlowEntry::Pending { id, request });
+             }
+             ProxyEvent::RequestComplete {
+                 id,
+diff --git a/proxelar-cli/src/interface/tui/ui.rs b/proxelar-cli/src/interface/tui/ui.rs
+index a7414d4..acc0454 100644
 --- a/proxelar-cli/src/interface/tui/ui.rs
 +++ b/proxelar-cli/src/interface/tui/ui.rs
-@@ -21,6 +21,15 @@
+@@ -14,51 +14,68 @@ use ratatui::{
+     Frame,
+ };
+ 
+ use super::state::EditSession;
+ 
+ use super::state::{matches_filter, AppState, DetailTab, FlowEntry};
+ use crate::interface::format_size;
  use crate::theme::Theme;
  use crate::wireguard_setup::WireGuardSetup;
-
-+// Keep application metadata next to the response size and timing without
-+// changing the built-in table when no extra column is configured.
+ 
 +fn response_row<'a>(mut cells: Vec<Cell<'a>>, source: Option<Cell<'a>>) -> Row<'a> {
 +    if let Some(source) = source {
 +        cells.insert(8, source);
@@ -166,10 +265,14 @@
  pub fn draw(f: &mut Frame, state: &mut AppState, wireguard_setup: Option<&WireGuardSetup>) {
      let filter = state.filter.as_deref();
      let filtered: Vec<(usize, &FlowEntry)> = state
-@@ -32,6 +41,19 @@
+         .entries
+         .iter()
+         .enumerate()
+         .filter(|(_, entry)| matches_filter(entry, filter))
+         .collect();
      let req_count = filtered.len();
      let pending_count = state.pending_count();
-
+ 
 +    let mut area = f.area();
 +    if let Some(header) = &state.header {
 +        let text = header(area.width);
@@ -186,7 +289,8 @@
      let chunks = if state.detail_open {
          Layout::default()
              .direction(Direction::Vertical)
-@@ -40,18 +62,15 @@
+             .constraints([
+                 Constraint::Min(8),
                  Constraint::Percentage(40),
                  Constraint::Length(1),
              ])
@@ -199,25 +303,41 @@
 -            .split(f.area())
 +            .split(area)
      };
-
+ 
 -    let title = format!(
 -        " Proxelar v{} \u{2500} {req_count} flows ",
 -        env!("CARGO_PKG_VERSION")
 -    );
 +    let title = format!(" {} \u{2500} {req_count} flows ", state.title);
-
+ 
      // `Table` owns and collects every supplied row. Limit construction to the
      // current terminal viewport while keeping selection/offset in global
-@@ -74,7 +93,7 @@
+     // filtered coordinates.
+     let visible_capacity = usize::from(chunks[0].height.saturating_sub(3)).max(1);
+     let visible_range = visible_row_range(
+         req_count,
+         state.table_state.selected(),
+         state.table_state.offset(),
+         visible_capacity,
+@@ -67,236 +84,292 @@ pub fn draw(f: &mut Frame, state: &mut AppState, wireguard_setup: Option<&WireGu
+     let mut visible_table_state = TableState::default();
+     visible_table_state.select(
+         state
+             .table_state
+             .selected()
+             .filter(|selected| visible_range.contains(selected))
+             .map(|selected| selected - visible_range.start),
      );
-
+ 
      // Request table
 -    let header = Row::new(vec![
 +    let mut header_cells = vec![
          Cell::from("Time"),
          Cell::from("Proto"),
          Cell::from("Method"),
-@@ -84,8 +103,11 @@
+         Cell::from("Host"),
+         Cell::from("Path"),
+         Cell::from("Status"),
          Cell::from("Type"),
          Cell::from("Size"),
          Cell::from("Duration"),
@@ -231,7 +351,8 @@
          Style::default()
              .fg(state.theme.table_header.0)
              .add_modifier(Modifier::BOLD),
-@@ -94,202 +116,255 @@
+     );
+ 
      let theme = &state.theme;
      let rows: Vec<Row> = filtered[visible_range.clone()]
          .iter()
@@ -244,7 +365,7 @@
 -                let uri = request.uri();
 -                let host = uri.host().unwrap_or("-");
 -                let path = path_and_query(uri);
--                // Disk captures keep an empty preview; show bytes observed on the wire.
+-                // Disk captures and bounded previews can omit bytes that were forwarded.
 -                let body_len = response.body_metadata().total_seen;
 -                let size = format_size(body_len);
 -                let time_str = format_time(request.time());
@@ -349,13 +470,38 @@
 -                    Cell::from("-"),
 -                    Cell::from(status).style(Style::default().fg(if stream.closed {
 -                        theme.tcp_state_closed.0
+-                    } else {
+-                        theme.tcp_state_live.0
+-                    })),
+-                    Cell::from("binary").style(Style::default().fg(theme.binary_type_label.0)),
+-                    Cell::from(format_size(size))
+-                        .style(Style::default().fg(theme.size_color(size))),
+-                    Cell::from(format!("{}ch", stream.chunks.len())),
+-                ])
+-            }
+-            FlowEntry::Dns { exchange } => {
+-                let status = if !exchange.completed {
+-                    "pending"
+-                } else if exchange.overridden {
+-                    "override"
+-                } else {
+-                    "upstream"
 +        .map(|(_idx, entry)| {
 +            let source = state.response_column.as_ref().map(|column| {
 +                let value = match entry {
 +                    FlowEntry::Complete { response, .. } => (column.value)(response),
 +                    FlowEntry::WebSocket { _response, .. } => (column.value)(_response),
 +                    _ => "-".into(),
-+                };
+                 };
+-                Row::new(vec![
+-                    Cell::from(format_time(exchange.time)),
+-                    Cell::from("DNS").style(Style::default().fg(theme.proto_color("DNS"))),
+-                    Cell::from(dns_query_type(exchange.query_type))
+-                        .style(Style::default().fg(theme.dns_query_type.0)),
+-                    Cell::from(exchange.name.to_string()),
+-                    Cell::from("-"),
+-                    Cell::from(status).style(Style::default().fg(if exchange.overridden {
+-                        theme.dns_state_override.0
 +                Cell::from(value)
 +            });
 +            match entry {
@@ -516,31 +662,28 @@
 +                    } else if exchange.overridden {
 +                        "override"
                      } else {
--                        theme.tcp_state_live.0
+-                        theme.dns_state_upstream.0
 -                    })),
--                    Cell::from("binary").style(Style::default().fg(theme.binary_type_label.0)),
--                    Cell::from(format_size(size))
--                        .style(Style::default().fg(theme.size_color(size))),
--                    Cell::from(format!("{}ch", stream.chunks.len())),
+-                    Cell::from("dns"),
+-                    Cell::from(format!("{}ans", exchange.answers.len())),
+-                    Cell::from("-"),
 -                ])
 -            }
--            FlowEntry::Dns { exchange } => {
--                let status = if !exchange.completed {
--                    "pending"
--                } else if exchange.overridden {
--                    "override"
+-            FlowEntry::Udp { exchange } => {
+-                let size = exchange.request.len() + exchange.response.len();
+-                let status = if exchange.response_received {
+-                    "complete"
 -                } else {
--                    "upstream"
+-                    "no-resp"
 -                };
 -                Row::new(vec![
 -                    Cell::from(format_time(exchange.time)),
--                    Cell::from("DNS").style(Style::default().fg(theme.proto_color("DNS"))),
--                    Cell::from(dns_query_type(exchange.query_type))
--                        .style(Style::default().fg(theme.dns_query_type.0)),
--                    Cell::from(exchange.name.to_string()),
--                    Cell::from("-"),
--                    Cell::from(status).style(Style::default().fg(if exchange.overridden {
--                        theme.dns_state_override.0
+-                    Cell::from("UDP").style(Style::default().fg(theme.proto_color("UDP"))),
+-                    Cell::from("DGRAM").style(Style::default().fg(theme.udp_dgram_label.0)),
+-                    Cell::from(exchange.target.as_str()),
+-                    Cell::from(exchange.client.as_str()),
+-                    Cell::from(status).style(Style::default().fg(if exchange.response_received {
+-                        theme.udp_state_complete.0
 +                        "upstream"
 +                    };
 +                    response_row(
@@ -568,29 +711,6 @@
 +                    let status = if exchange.response_received {
 +                        "complete"
                      } else {
--                        theme.dns_state_upstream.0
--                    })),
--                    Cell::from("dns"),
--                    Cell::from(format!("{}ans", exchange.answers.len())),
--                    Cell::from("-"),
--                ])
--            }
--            FlowEntry::Udp { exchange } => {
--                let size = exchange.request.len() + exchange.response.len();
--                let status = if exchange.response_received {
--                    "complete"
--                } else {
--                    "no-resp"
--                };
--                Row::new(vec![
--                    Cell::from(format_time(exchange.time)),
--                    Cell::from("UDP").style(Style::default().fg(theme.proto_color("UDP"))),
--                    Cell::from("DGRAM").style(Style::default().fg(theme.udp_dgram_label.0)),
--                    Cell::from(exchange.target.as_str()),
--                    Cell::from(exchange.client.as_str()),
--                    Cell::from(status).style(Style::default().fg(if exchange.response_received {
--                        theme.udp_state_complete.0
--                    } else {
 -                        theme.udp_state_no_response.0
 -                    })),
 -                    Cell::from("binary").style(Style::default().fg(theme.binary_type_label.0)),
@@ -626,7 +746,7 @@
              }
          })
          .collect();
-
+ 
 -    let table = Table::new(
 -        rows,
 -        [
@@ -674,6 +794,31 @@
 +                .bg(state.theme.selection_bg.0)
 +                .add_modifier(Modifier::BOLD),
 +        );
-
+ 
      if state.entries.is_empty() {
          if let Some(setup) = wireguard_setup {
+             draw_wireguard_setup(f, chunks[0], setup);
+         } else {
+             f.render_stateful_widget(table, chunks[0], &mut visible_table_state);
+         }
+     } else {
+         f.render_stateful_widget(table, chunks[0], &mut visible_table_state);
+     }
+diff --git a/proxelar-cli/src/lib.rs b/proxelar-cli/src/lib.rs
+index 8316e74..f2d782c 100644
+--- a/proxelar-cli/src/lib.rs
++++ b/proxelar-cli/src/lib.rs
+@@ -8,12 +8,12 @@
+ 
+ pub mod theme;
+ #[path = "interface/tui/mod.rs"]
+ pub mod tui;
+ pub mod wireguard_setup;
+ 
+ // Share formatting with the binary's terminal interface without exposing
+ // terminal or web server internals as part of the TUI library API.
+ mod interface {
+     mod format_size;
+-    pub(crate) use format_size::format_size;
++    pub use format_size::format_size;
+ }

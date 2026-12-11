@@ -1,8 +1,8 @@
 diff --git a/proxelar-proto/src/http1/connection.rs b/proxelar-proto/src/http1/connection.rs
-index 56e271e..1654d86 100644
+index b3acb87..1654d86 100644
 --- a/proxelar-proto/src/http1/connection.rs
 +++ b/proxelar-proto/src/http1/connection.rs
-@@ -1,13 +1,13 @@
+@@ -1,14 +1,14 @@
  use std::collections::HashMap;
  use std::hash::Hash;
  use std::pin::Pin;
@@ -13,22 +13,32 @@ index 56e271e..1654d86 100644
  
  use bytes::{Buf as _, Bytes, BytesMut};
  use futures_core::Stream;
--use futures_util::{stream::FuturesUnordered, StreamExt as _};
-+use futures_util::StreamExt as _;
+ use futures_util::StreamExt as _;
  use http::{Method, StatusCode, Version};
  use tokio::io::{
      split, AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, ReadHalf, WriteHalf,
-@@ -612,14 +612,29 @@
-     where
-         I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-     {
+ };
+@@ -602,31 +602,46 @@ pub struct Http1Client {
+     availability: Arc<Semaphore>,
+ }
+ 
+ impl Http1Client {
+     /// Whether the connection has stopped accepting requests.
+     pub fn is_closed(&self) -> bool {
+         self.command_tx.is_closed()
+     }
+ 
+     pub fn new<I>(io: I, config: ConnectionConfig) -> Self
++    where
++        I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
++    {
 +        Self::spawn(io, config, None)
 +    }
 +
 +    fn spawn<I>(io: I, config: ConnectionConfig, pool: Option<(Weak<PoolEntries>, PoolKey)>) -> Self
-+    where
-+        I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-+    {
+     where
+         I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+     {
          let (command_tx, command_rx) = mpsc::channel(1);
          let availability = Arc::new(Semaphore::new(1));
 -        tokio::spawn(run_client(
@@ -54,7 +64,21 @@ index 56e271e..1654d86 100644
          Self {
              command_tx,
              availability,
-@@ -1179,10 +1194,14 @@
+         }
+     }
+ 
+     pub async fn send_request(
+         &self,
+         request: ProxyRequest,
+     ) -> Result<ProxyResponse, ProtocolError> {
+@@ -1172,59 +1187,87 @@ pub type BoxIo = Box<dyn AsyncIo>;
+ 
+ /// Route-aware connector used by [`Http1Pool`].
+ pub trait Http1Connector: Send + Sync + 'static {
+     fn connect(&self, key: PoolKey) -> BoxFuture<'static, Result<BoxIo, ProtocolError>>;
+ }
+ 
+ /// Keep-alive pool keyed by destination, TLS mode, and outbound route.
  pub struct Http1Pool<C> {
      connector: Arc<C>,
      config: ConnectionConfig,
@@ -62,16 +86,23 @@ index 56e271e..1654d86 100644
 +    entries: Arc<PoolEntries>,
  }
  
--const MAX_CONNECTIONS_PER_KEY: usize = 5;
 +// The map is never held across an await, so cancellation can retire a
 +// connecting entry synchronously without a separate task or lock.
 +type PoolEntries = PoolMutex<HashMap<PoolKey, PoolEntry>>;
 +
-+const MAX_POOLED_CONNECTIONS_PER_KEY: usize = 5;
+ const MAX_POOLED_CONNECTIONS_PER_KEY: usize = 5;
  
  struct PoolEntry {
      clients: Vec<Http1Client>,
-@@ -1198,6 +1217,30 @@
+     connect_lock: Arc<Mutex<()>>,
+ }
+ 
+ impl Default for PoolEntry {
+     fn default() -> Self {
+         Self {
+             clients: Vec::new(),
+             connect_lock: Arc::new(Mutex::new(())),
+         }
      }
  }
  
@@ -102,15 +133,19 @@ index 56e271e..1654d86 100644
  struct ClientReservation {
      client: Http1Client,
      permit: OwnedSemaphorePermit,
-@@ -1206,7 +1249,6 @@
+     reused: bool,
+ }
  
  enum PoolChoice {
      Reserved(ClientReservation),
--    Wait(Vec<Http1Client>),
      Connect(Arc<Mutex<()>>),
  }
  
-@@ -1218,7 +1260,7 @@
+ impl<C> Http1Pool<C>
+ where
+     C: Http1Connector,
+ {
+     pub fn new(connector: C, config: ConnectionConfig) -> Self {
          Self {
              connector: Arc::new(connector),
              config,
@@ -119,36 +154,18 @@ index 56e271e..1654d86 100644
          }
      }
  
-@@ -1244,43 +1286,17 @@
+     pub async fn send(
+         &self,
+         key: PoolKey,
+         request: ProxyRequest,
+     ) -> Result<ProxyResponse, ProtocolError> {
+         Ok(self.send_with_upgrade(key, request).await?.response)
+     }
+@@ -1242,109 +1285,123 @@ where
+                     let client = reservation.client.clone();
                      let outcome = client.send_reserved(request, reservation.permit).await;
                      (client, outcome, reservation.reused)
                  }
--                PoolChoice::Wait(clients) => {
--                    // A slow response must not pin a queued request to its
--                    // connection while another becomes idle. Wait on the
--                    // bounded per-origin set: semaphore queues wake only the
--                    // next waiter, rather than broadcasting to every request.
--                    let mut available: FuturesUnordered<_> = clients
--                        .into_iter()
--                        .map(|client| async move {
--                            let permit = Arc::clone(&client.availability).acquire_owned().await;
--                            (client, permit)
--                        })
--                        .collect();
--                    let Some((client, permit)) = available.next().await else {
--                        continue;
--                    };
--                    // Cancel the other reservations before sending. Dropping
--                    // this request also removes all its semaphore waiters and
--                    // returns any permit already assigned by a concurrent wake.
--                    drop(available);
--                    let Ok(permit) = permit else {
--                        self.remove_if_current(&key, &client).await;
--                        continue;
--                    };
--                    let outcome = client.send_reserved(request, permit).await;
--                    (client, outcome, true)
--                }
                  PoolChoice::Connect(_) => unreachable!("acquire resolves connection choices"),
              };
  
@@ -165,7 +182,16 @@ index 56e271e..1654d86 100644
                      // Only a stale pooled connection warrants a transparent
                      // retry. Repeatedly retrying an immediately closed fresh
                      // connection would create an unbounded reconnect loop.
-@@ -1297,24 +1313,33 @@
+                     if !reused {
+                         return Err(
+                             ClientSendError::NotSent(returned_request).into_protocol_error()
+                         );
+                     }
+                     request = *returned_request;
+                 }
+             }
+         }
+     }
  
      async fn acquire(&self, key: &PoolKey) -> Result<PoolChoice, ProtocolError> {
          let choice = {
@@ -204,18 +230,21 @@ index 56e271e..1654d86 100644
          let permit = Arc::clone(&client.availability)
              .try_acquire_owned()
              .map_err(|_| {
-@@ -1323,13 +1348,23 @@
+                 ProtocolError::new(
+                     ErrorKind::Io,
                      "new HTTP/1 connection closed before accepting the request",
                  )
              })?;
--        self.entries
--            .lock()
--            .await
--            .entry(key.clone())
--            .or_default()
--            .clients
--            .push(client.clone());
-+        {
+         {
+-            let mut entries = self.entries.lock().await;
+-            let clients = &mut entries.entry(key.clone()).or_default().clients;
+-            if clients.len() >= MAX_POOLED_CONNECTIONS_PER_KEY {
+-                // A pool bounds connections retained for reuse, not concurrent
+-                // downloads. Removing our handle leaves an active driver and
+-                // its response body alive; it closes after that response rather
+-                // than returning to this pool. A stalled consumer therefore
+-                // cannot make unrelated requests wait for an upstream slot.
+-                clients.remove(0);
 +            let mut entries = self.entries.lock().unwrap();
 +            // The new driver can close before publication. Its cleanup and
 +            // this check share the map lock so that neither can miss the other.
@@ -230,12 +259,13 @@ index 56e271e..1654d86 100644
 +                    clients.remove(0);
 +                }
 +                clients.push(client.clone());
-+            }
-+        }
+             }
+-            clients.push(client.clone());
+         }
          Ok(PoolChoice::Reserved(ClientReservation {
              client,
              permit,
-@@ -1337,19 +1372,20 @@
+             reused: false,
          }))
      }
  
@@ -259,7 +289,8 @@ index 56e271e..1654d86 100644
              .values()
              .filter(|entry| !entry.clients.is_empty())
              .count()
-@@ -1358,7 +1394,7 @@
+     }
+ 
      pub async fn is_empty(&self) -> bool {
          self.entries
              .lock()
@@ -268,14 +299,24 @@ index 56e271e..1654d86 100644
              .values()
              .all(|entry| entry.clients.is_empty())
      }
-@@ -1378,8 +1414,175 @@
+ }
+ 
+ fn choose_pool_client(entry: &mut PoolEntry) -> PoolChoice {
+     entry.clients.retain(|client| !client.is_closed());
+     if let Some(reservation) = entry.clients.iter().find_map(|client| {
+         Arc::clone(&client.availability)
+             .try_acquire_owned()
+@@ -1352,10 +1409,180 @@ fn choose_pool_client(entry: &mut PoolEntry) -> PoolChoice {
+             .map(|permit| ClientReservation {
+                 client: client.clone(),
+                 permit,
+                 reused: true,
+             })
      }) {
          return PoolChoice::Reserved(reservation);
      }
--    if entry.clients.len() < MAX_CONNECTIONS_PER_KEY {
--        return PoolChoice::Connect(Arc::clone(&entry.connect_lock));
-+    PoolChoice::Connect(Arc::clone(&entry.connect_lock))
-+}
+     PoolChoice::Connect(Arc::clone(&entry.connect_lock))
+ }
 +
 +#[cfg(test)]
 +mod pool_tests {
@@ -444,6 +485,5 @@ index 56e271e..1654d86 100644
 +            finish_close(&mut peer, response).await;
 +        }
 +        assert!(pool.entries.try_lock().unwrap().is_empty());
-     }
--    PoolChoice::Wait(entry.clients.clone())
- }
++    }
++}

@@ -15,7 +15,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 ENGINE = ROOT / "src/archivebox_proxy/engine"
 TOOLCHAIN = "1.99.1"
-REVISION = "4ffb4502b1da6a8d4e144b954eb764d435b874c0"
+REVISION = "089e865c0640843435b2dd141c7581a70d729716"
 REPOSITORY = "https://github.com/emanuele-em/proxelar"
 
 

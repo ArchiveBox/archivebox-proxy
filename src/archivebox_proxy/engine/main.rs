@@ -9,8 +9,8 @@ use archivebox_proxy_engine::{
     trust,
 };
 use proxyapi::{
-    DnsConfig, InterceptConfig, InterceptDecision, Proxy, ProxyConfig, ProxyMode,
-    UpstreamTlsConfig, WireGuardConfig,
+    CaptureCompletion, DnsConfig, InterceptConfig, InterceptDecision, Proxy, ProxyConfig,
+    ProxyMode, UpstreamTlsConfig, WireGuardConfig,
 };
 use std::{
     fs::{self, File, OpenOptions},
@@ -24,9 +24,9 @@ use tokio::{sync::mpsc, task::JoinSet};
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::{Layer, layer::SubscriberExt, util::SubscriberInitExt};
 
-fn tui_header(runtime: &Runtime, width: u16) -> proxelar::interface::tui::Text<'static> {
-    use proxelar::interface::format_size;
-    use proxelar::interface::tui::{Color, Line, Span, Style, Text};
+fn tui_header(runtime: &Runtime, width: u16) -> proxelar::tui::Text<'static> {
+    use proxelar::tui::format_size;
+    use proxelar::tui::{Color, Line, Span, Style, Text};
     // These are in-memory totals maintained by publication, pruning and archive
     // discovery. Rendering never takes a database lock or touches the disk.
     let (bytes, bodies) = runtime.cache.totals();
@@ -282,6 +282,8 @@ async fn run() -> Result<()> {
     let (replay_tx, replay_rx) = mpsc::channel(32);
     let mut replay_rx = Some(replay_rx);
     let log_start = fs::metadata(args.data.join("proxy.log"))?.len();
+    // Both listeners share the bounded background disk capture budget.
+    let capture_completion = CaptureCompletion::new(64, Duration::from_secs(30));
     for worker in [true, false] {
         let (events_tx, events_rx) = mpsc::channel(4096);
         let state = runtime.clone();
@@ -298,7 +300,7 @@ async fn run() -> Result<()> {
                     match interactive.intercept(id, request.clone(), &ui_events).await {
                         Ok(InterceptDecision::Forward) => {}
                         Ok(decision) => return decision,
-                        Err(()) => {
+                        Err(_) => {
                             return InterceptDecision::Block {
                                 status: 504,
                                 body: bytes::Bytes::new(),
@@ -335,7 +337,8 @@ async fn run() -> Result<()> {
                 None
             },
         })
-        .with_body_capture_directory(Some(args.data.clone()));
+        .with_body_capture_directory(Some(args.data.clone()))
+        .with_capture_completion(Some(capture_completion.clone()));
         let proxy = match &args.route_rules {
             Some(rules) => proxy.with_route_rules(Arc::clone(rules)),
             None => proxy,
@@ -422,13 +425,13 @@ async fn run() -> Result<()> {
         let shutdown = stop.clone();
         let ui_runtime = runtime.clone();
         background.spawn(async move {
-            proxelar::interface::tui::run_with_config(
+            if let Err(error) = proxelar::tui::run_with_config(
                 ui_rx,
                 interactive,
                 replay_tx,
                 None,
                 shutdown,
-                proxelar::interface::tui::TuiConfig {
+                proxelar::tui::TuiConfig {
                     title: format!("archivebox-proxy v{} · Proxelar", env!("CARGO_PKG_VERSION")),
                     header: Some(Arc::new(move |width| tui_header(&ui_runtime, width))),
                     response_size_suffix: Some(|response| {
@@ -438,7 +441,7 @@ async fn run() -> Result<()> {
                             ""
                         }
                     }),
-                    response_column: Some(proxelar::interface::tui::ResponseColumn {
+                    response_column: Some(proxelar::tui::ResponseColumn {
                         title: "Source",
                         width: 13,
                         value: |response| {
@@ -459,7 +462,10 @@ async fn run() -> Result<()> {
                     ..Default::default()
                 },
             )
-            .await;
+            .await
+            {
+                tracing::error!("TUI error: {error}");
+            }
             Ok(())
         });
     } else {
