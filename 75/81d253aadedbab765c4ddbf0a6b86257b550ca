@@ -1,0 +1,16 @@
+src/archivebox_proxy/engine/patches/proxelar.http-capture-exclusion.patch
+  h_923c208e183a7b 1-287
+src/archivebox_proxy/engine/runtime.rs
+  h_923c208e183a7b 14,53-119,326,374-388,410,452,493,507,569,609
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "7581d253aadedbab765c4ddbf0a6b86257b550ca",
+  "prompts": {},
+  "humans": {
+    "h_923c208e183a7b": {
+      "author": "Nick Sweeting <git@sweeting.me>"
+    }
+  }
+}
