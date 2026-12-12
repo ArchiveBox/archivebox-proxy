@@ -81,42 +81,6 @@ fn log_target<'a>(uri: &http::Uri, target: &'a str) -> Cow<'a, str> {
     Cow::Borrowed(target)
 }
 
-#[cfg(test)]
-mod log_target_tests {
-    use super::log_target;
-
-    #[test]
-    fn github_and_blob_credentials_do_not_enter_proxy_logs() {
-        for target in [
-            "https://api.github.com/repos/ArchiveBox/ArchiveBox/actions/runs?token=not-a-secret",
-            "https://uploads.github.com/repos/ArchiveBox/ArchiveBox/releases/7/assets?token=not-a-secret",
-            "https://release-assets.githubusercontent.com/archive.zip?token=not-a-secret",
-            "https://pkg-containers.githubusercontent.com/blobs/sha256:42?token=not-a-secret",
-            "https://token.actions.githubusercontent.com/_services/token?token=not-a-secret",
-            "https://results-receiver.actions.githubusercontent.com/twirp/ListArtifacts?token=not-a-secret",
-            "https://productionresultssa0.blob.core.windows.net/actions-results/archive.zip?sig=not-a-secret",
-            "https://API.GITHUB.COM./path?token=not-a-secret",
-        ] {
-            let uri = target.parse().unwrap();
-            assert_eq!(log_target(&uri, target), target.split_once('?').unwrap().0);
-        }
-    }
-
-    #[test]
-    fn url_userinfo_does_not_enter_proxy_logs() {
-        let target = "https://user:not-a-secret@github.com:443/repo?token=not-a-secret";
-        let uri = target.parse().unwrap();
-        assert_eq!(log_target(&uri, target), "https://github.com:443/repo");
-    }
-
-    #[test]
-    fn public_vendor_generation_stays_visible() {
-        let target = "https://storage.googleapis.com/chrome-for-testing-public/157.0.8103.38/linux64/chrome-linux64.zip?generation=1793667047341974";
-        let uri = target.parse().unwrap();
-        assert_eq!(log_target(&uri, target), target);
-    }
-}
-
 impl Runtime {
     pub fn new(
         cache: Arc<Cache>,
@@ -948,4 +912,40 @@ fn public_ip(ip: IpAddr) -> bool {
     });
     !private.iter().any(|range| range.contains(&ip))
         || exceptions.iter().any(|range| range.contains(&ip))
+}
+
+#[cfg(test)]
+mod log_target_tests {
+    use super::log_target;
+
+    #[test]
+    fn github_and_blob_credentials_do_not_enter_proxy_logs() {
+        for target in [
+            "https://api.github.com/repos/ArchiveBox/ArchiveBox/actions/runs?token=not-a-secret",
+            "https://uploads.github.com/repos/ArchiveBox/ArchiveBox/releases/7/assets?token=not-a-secret",
+            "https://release-assets.githubusercontent.com/archive.zip?token=not-a-secret",
+            "https://pkg-containers.githubusercontent.com/blobs/sha256:42?token=not-a-secret",
+            "https://token.actions.githubusercontent.com/_services/token?token=not-a-secret",
+            "https://results-receiver.actions.githubusercontent.com/twirp/ListArtifacts?token=not-a-secret",
+            "https://productionresultssa0.blob.core.windows.net/actions-results/archive.zip?sig=not-a-secret",
+            "https://API.GITHUB.COM./path?token=not-a-secret",
+        ] {
+            let uri = target.parse().unwrap();
+            assert_eq!(log_target(&uri, target), target.split_once('?').unwrap().0);
+        }
+    }
+
+    #[test]
+    fn url_userinfo_does_not_enter_proxy_logs() {
+        let target = "https://user:not-a-secret@github.com:443/repo?token=not-a-secret";
+        let uri = target.parse().unwrap();
+        assert_eq!(log_target(&uri, target), "https://github.com:443/repo");
+    }
+
+    #[test]
+    fn public_vendor_generation_stays_visible() {
+        let target = "https://storage.googleapis.com/chrome-for-testing-public/157.0.8103.38/linux64/chrome-linux64.zip?generation=1793667047341974";
+        let uri = target.parse().unwrap();
+        assert_eq!(log_target(&uri, target), target);
+    }
 }
