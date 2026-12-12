@@ -9,9 +9,10 @@ COPY bin ./bin
 COPY pyproject.toml uv.lock LICENSE README.md ./
 # COPY preserves source timestamps. A shared Cargo target may contain a newer
 # binary built from different contents; refresh this crate before reuse.
+# uv and its managed Python must both use the builder's configured CA bundle.
 RUN --mount=type=cache,target=/build/target --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,target=/root/.cache \
     touch src/archivebox_proxy/engine/main.rs && \
-    uv run --no-project --python 3.13 python bin/build_engine.py --locked --release && \
+    SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt uv run --no-project --python 3.13 python bin/build_engine.py --locked --release && \
     cp target/release/archivebox-proxy-engine /usr/local/bin/archivebox-proxy
 
 FROM debian:bookworm-slim
