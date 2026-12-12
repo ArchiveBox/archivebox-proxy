@@ -10,7 +10,9 @@ import sqlite3
 import ssl
 import subprocess
 import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from threading import Event, Thread
 
 import pytest
 from test_proxy_live import Proxy
@@ -102,24 +104,57 @@ if (process.argv[2] === 'prefix') {
 
 
 def test_concurrent_prefix_reads_do_not_serialize_after_repeated_cancellation(tmp_path):
+    stopped = Event()
+
+    class Origin(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_GET(self):
+            # A known-length response can finish filling the cache after a
+            # disconnect. This test needs a stream that actually cancels.
+            if stopped.wait(0.25):
+                return
+            self.close_connection = True
+            self.send_response(200)
+            self.send_header("Transfer-Encoding", "chunked")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            try:
+                while not stopped.is_set():
+                    self.wfile.write(b"1\r\n*\r\n")
+                    self.wfile.flush()
+                    stopped.wait(0.005)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+        def log_message(self, *_):
+            pass
+
+    class Server(ThreadingHTTPServer):
+        request_queue_size = 64
+
     proxy = Proxy(tmp_path / "response-prefix", "--no-record", "--no-replay")
+    address = f"http://127.0.0.1:{proxy.port}"
     try:
-        # setup-uv stops after the matching NDJSON record. None of these clients
-        # promises to finish the response, so repeatedly electing one of them to
-        # fill the cache must not serialize every other client's manifest read.
-        result = subprocess.run(
-            [
-                "node",
-                "--input-type=module",
-                "-e",
-                """
+        with Server(("127.0.0.1", 0), Origin) as origin:
+            thread = Thread(target=origin.serve_forever, kwargs={"poll_interval": 0.05})
+            thread.start()
+            url = f"http://127.0.0.1:{origin.server_port}/prefix"
+            try:
+                result = subprocess.run(
+                    [
+                        "node",
+                        "--input-type=module",
+                        "-e",
+                        """
 import assert from 'node:assert/strict';
 const results = await Promise.all(Array.from({length: 40}, async () => {
     const response = await fetch(
-        'https://httpbingo.org/drip?duration=5&numbytes=1000&delay=0.25',
+        process.argv[1],
         {headers: {'User-Agent': 'archivebox-proxy'}, signal: AbortSignal.timeout(5000)},
     );
     assert.equal(response.status, 200);
+    assert.equal(response.headers.has('content-length'), false);
     const reader = response.body.getReader();
     try {
         const {done, value} = await reader.read();
@@ -134,23 +169,41 @@ const results = await Promise.all(Array.from({length: 40}, async () => {
 assert.deepEqual(results, Array(40).fill(200));
 console.log('40 response prefix reads completed');
 """,
-            ],
-            env={
-                **os.environ,
-                "HTTP_PROXY": f"http://127.0.0.1:{proxy.port}",
-                "HTTPS_PROXY": f"http://127.0.0.1:{proxy.port}",
-                "NODE_USE_ENV_PROXY": "1",
-                "NODE_EXTRA_CA_CERTS": str(proxy.data / "ca/proxelar-ca.pem"),
-            },
-            capture_output=True,
-            text=True,
-            timeout=15,
-            check=False,
-        )
-        assert result.returncode == 0, result.stderr
-        assert "40 response prefix reads completed" in result.stdout
+                        url,
+                    ],
+                    env={
+                        **os.environ,
+                        "HTTP_PROXY": address,
+                        "HTTPS_PROXY": address,
+                        "http_proxy": address,
+                        "https_proxy": address,
+                        "NO_PROXY": "",
+                        "no_proxy": "",
+                        "NODE_USE_ENV_PROXY": "1",
+                        "NODE_EXTRA_CA_CERTS": str(proxy.data / "ca/proxelar-ca.pem"),
+                    },
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                    check=False,
+                )
+                assert result.returncode == 0, result.stderr
+                assert "40 response prefix reads completed" in result.stdout
+            finally:
+                stopped.set()
+                origin.shutdown()
+                thread.join()
     finally:
         proxy.close()
+
+    with sqlite3.connect(proxy.data / "cache.sqlite3") as db:
+        assert db.execute("SELECT count(*) FROM responses").fetchone() == (0,)
+    log = proxy.log_path.read_text()
+    assert sum(
+        " MISS visitor " in line and line.endswith(f" GET {url}")
+        for line in log.splitlines()
+    ) == 40
+    assert log.count("Capture incomplete") >= 2
 
 
 def test_slow_responses_do_not_block_other_requests_to_the_same_origin(tmp_path):
