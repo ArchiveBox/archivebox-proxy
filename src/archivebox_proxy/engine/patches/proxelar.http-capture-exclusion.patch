@@ -1,0 +1,287 @@
+diff --git a/proxyapi/src/handler.rs b/proxyapi/src/handler.rs
+index 921b588..1f986fb 100644
+--- a/proxyapi/src/handler.rs
++++ b/proxyapi/src/handler.rs
+@@ -555,6 +555,7 @@ pub struct CapturingHandler {
+     /// ID assigned at the start of `handle_request` so that related events
+     /// share the same ID and the UI can correlate them.
+     pending_id: Option<u64>,
++    capture_http: bool,
+     intercept: Option<Arc<InterceptConfig>>,
+     body_capture_limit: Option<usize>,
+     body_capture_directory: Option<std::path::PathBuf>,
+@@ -572,6 +573,7 @@ impl Clone for CapturingHandler {
+             event_tx: self.event_tx.clone(),
+             captured_request: None,
+             pending_id: None,
++            capture_http: true,
+             intercept: self.intercept.clone(),
+             body_capture_limit: self.body_capture_limit,
+             body_capture_directory: self.body_capture_directory.clone(),
+@@ -640,6 +642,7 @@ impl CapturingHandler {
+             event_tx,
+             captured_request: None,
+             pending_id: None,
++            capture_http: true,
+             intercept: None,
+             body_capture_limit: DEFAULT_BODY_CAPTURE_LIMIT,
+             body_capture_directory: None,
+@@ -727,6 +730,35 @@ impl CapturingHandler {
+         self.captured_request.take()
+     }
+
++    fn omit_http_capture(&mut self) {
++        self.capture_http = false;
++        let Some(request) = self.take_captured_request() else {
++            return;
++        };
++        // Only the completion snapshot is changed. The origin still receives
++        // the original request, including the headers it needs to authorize it.
++        let mut uri = request.uri().clone().into_parts();
++        if let Some((_, host)) = uri
++            .authority
++            .as_ref()
++            .and_then(|authority| authority.as_str().rsplit_once('@'))
++        {
++            uri.authority = host.parse().ok();
++        }
++        uri.path_and_query = request.uri().path().parse().ok();
++        self.captured_request = Some(CapturedRequest::buffered(
++            ProxiedRequest::new_with_body_metadata(
++                request.method().clone(),
++                http::Uri::from_parts(uri).unwrap_or_else(|_| http::Uri::from_static("/")),
++                request.version(),
++                HeaderBlock::new(),
++                Bytes::new(),
++                request.body_metadata(),
++                request.time(),
++            ),
++        ));
++    }
++
+     fn should_buffer_response(&self) -> bool {
+         #[cfg(feature = "scripting")]
+         {
+@@ -770,6 +802,7 @@ impl CapturingHandler {
+     ) -> Option<ProxyRequest> {
+         let id = next_id();
+         self.pending_id = Some(id);
++        self.capture_http = true;
+
+         let mut method = req.method().clone();
+         let mut uri = req.uri().clone();
+@@ -800,6 +833,7 @@ impl CapturingHandler {
+                     .into_proxied_request();
+                 match cfg.intercept(id, snapshot, &self.event_tx).await {
+                     Ok(InterceptDecision::Forward) => {}
++                    Ok(InterceptDecision::ForwardWithoutHttpCapture) => self.omit_http_capture(),
+                     Ok(InterceptDecision::Modified {
+                         method: m,
+                         uri: u,
+@@ -989,7 +1023,7 @@ impl CapturingHandler {
+         res: Response<ProxyBody>,
+     ) -> Response<ProxyBody> {
+         let (parts, body) = res.into_parts();
+-        if !self.should_buffer_response() {
++        if !self.capture_http || !self.should_buffer_response() {
+             return self.stream_response(parts, body).await;
+         }
+
+@@ -1103,6 +1137,16 @@ impl CapturingHandler {
+         parts: http::response::Parts,
+         body: ProxyBody,
+     ) -> Response<ProxyBody> {
++        if !self.capture_http {
++            // An excluded response must not open the disk spool. The same
++            // stream wrapper can still count delivered bytes and cancellation.
++            return self.stream_response_with_capture(
++                parts,
++                body,
++                BodyCapture::new(Some(0)),
++                false,
++            );
++        }
+         // File creation can await the blocking pool. Keep request ownership on
+         // the handler until then so cancellation still emits its completion.
+         let response_capture = match &self.body_capture_directory {
+@@ -1123,7 +1167,12 @@ impl CapturingHandler {
+     ) -> Response<ProxyBody> {
+         let status = parts.status;
+         let version = parts.version;
+-        let headers = ordered_headers(&parts.headers, &parts.extensions);
++        let capture_http = self.capture_http;
++        let headers = if capture_http {
++            ordered_headers(&parts.headers, &parts.extensions)
++        } else {
++            HeaderBlock::new()
++        };
+         let request = self.take_captured_request_state();
+         let id = self.pending_id.take().unwrap_or_else(next_id);
+         let event_tx = self.event_tx_clone();
+@@ -1147,6 +1196,16 @@ impl CapturingHandler {
+             };
+
+             let response_snapshot = response_capture_for_body.snapshot();
++            if !capture_http {
++                tracing::info!(
++                    target: "proxyapi::proxy",
++                    flow_id = id,
++                    status = status.as_u16(),
++                    bytes = response_snapshot.total_seen,
++                    cancelled = response_snapshot.cancelled,
++                    "Forwarded HTTP response without capture"
++                );
++            }
+             if log_truncation && response_snapshot.file.is_none() {
+                 log_truncated_capture("response", &response_snapshot);
+             }
+@@ -1156,7 +1215,12 @@ impl CapturingHandler {
+                 headers,
+                 response_snapshot.bytes,
+                 BodyMetadata {
+-                    truncated: response_snapshot.truncated,
++                    // Deliberate omission is not an interrupted response.
++                    truncated: if capture_http {
++                        response_snapshot.truncated
++                    } else {
++                        response_snapshot.cancelled
++                    },
+                     total_seen: response_snapshot.total_seen,
+                 },
+                 now_millis(),
+@@ -1296,11 +1360,18 @@ impl CapturingHandler {
+     }
+
+     pub(crate) fn emit_response_snapshot(&mut self, parts: &http::response::Parts, body: Bytes) {
+-        let proxied_response = ProxiedResponse::new(
++        let metadata = BodyMetadata::complete(body.len());
++        let (headers, body) = if self.capture_http {
++            (ordered_headers(&parts.headers, &parts.extensions), body)
++        } else {
++            (HeaderBlock::new(), Bytes::new())
++        };
++        let proxied_response = ProxiedResponse::new_with_body_metadata(
+             parts.status,
+             parts.version,
+-            ordered_headers(&parts.headers, &parts.extensions),
++            headers,
+             body,
++            metadata,
+             now_millis(),
+         );
+
+@@ -1325,6 +1396,13 @@ impl CapturingHandler {
+         parts: http::request::Parts,
+         request_body: RequestBody,
+     ) -> Request<ProxyBody> {
++        if !self.capture_http {
++            let body = match request_body {
++                RequestBody::Buffered(body) => body::collected(body),
++                RequestBody::Streaming { body, .. } => body,
++            };
++            return Request::from_parts(parts, body);
++        }
+         match request_body {
+             RequestBody::Buffered(body) => {
+                 self.captured_request = Some(CapturedRequest::buffered(ProxiedRequest::new(
+@@ -1367,6 +1445,7 @@ impl CapturingHandler {
+         // RequestComplete events for the same flow share the same ID.
+         let id = next_id();
+         self.pending_id = Some(id);
++        self.capture_http = true;
+
+         let (mut parts, incoming) = req.into_parts();
+         if let Some(rules) = &self.route_rules {
+@@ -1614,6 +1693,7 @@ impl CapturingHandler {
+                     Ok(InterceptDecision::Forward) => {
+                         // Pass through unchanged — fall to the return below.
+                     }
++                    Ok(InterceptDecision::ForwardWithoutHttpCapture) => self.omit_http_capture(),
+                     Ok(InterceptDecision::Modified {
+                         method,
+                         uri,
+@@ -2372,6 +2452,69 @@ mod tests {
+         }
+     }
+
++    #[tokio::test]
++    async fn forward_without_http_capture_delivers_wire_content_and_a_metadata_event() {
++        let (events, mut received) = mpsc::channel(4);
++        let id = Arc::new(std::sync::atomic::AtomicU64::new(0));
++        let intercept_id = id.clone();
++        let intercept = InterceptConfig::with_handler(move |id, _| {
++            intercept_id.store(id, std::sync::atomic::Ordering::Relaxed);
++            async { InterceptDecision::ForwardWithoutHttpCapture }
++        });
++        let directory = tempfile::tempdir().unwrap();
++        let mut handler = CapturingHandler::new(events)
++            .with_intercept(intercept)
++            .with_body_capture_directory(Some(directory.path().to_path_buf()));
++        let incoming = Request::builder()
++            .method(Method::POST)
++            .uri("https://api.github.com/actions?proof=local-test")
++            .header("authorization", "Bearer local-test")
++            .body(body::full(Bytes::from_static(b"request content")))
++            .unwrap();
++        match handler.handle_compat_request(incoming).await {
++            CompatRequestOrResponse::Request(request) => {
++                assert_eq!(request.uri().query(), Some("proof=local-test"));
++                assert_eq!(request.headers()["authorization"], "Bearer local-test");
++                assert_eq!(
++                    request.into_body().collect().await.unwrap().to_bytes().as_ref(),
++                    b"request content"
++                );
++            }
++            _ => panic!("request must forward"),
++        }
++        let response = Response::builder()
++            .status(StatusCode::OK)
++            .header("set-cookie", "proof=local-test")
++            .header("content-length", "16")
++            .body(body::full(Bytes::from_static(b"response content")))
++            .unwrap();
++        let delivered = handler.handle_upstream_response(response).await;
++        assert_eq!(delivered.headers()["set-cookie"], "proof=local-test");
++        assert_eq!(delivered.headers()["content-length"], "16");
++        assert_eq!(body_bytes(delivered).await.as_ref(), b"response content");
++        let ProxyEvent::RequestComplete {
++            id: terminal_id,
++            request,
++            response,
++            cancelled,
++            body_file,
++        } = received.recv().await.unwrap() else {
++            panic!("missing completion");
++        };
++        assert_eq!(terminal_id, id.load(std::sync::atomic::Ordering::Relaxed));
++        assert!(!cancelled);
++        assert!(body_file.is_none());
++        assert_eq!(request.uri().to_string(), "https://api.github.com/actions");
++        assert!(request.headers().is_empty());
++        assert!(request.body().is_empty());
++        assert_eq!(response.status(), StatusCode::OK);
++        assert_eq!(response.body_metadata().total_seen, 16);
++        assert!(!response.body_metadata().truncated);
++        assert!(response.headers().is_empty());
++        assert!(response.body().is_empty());
++        assert!(received.try_recv().is_err());
++    }
++
+     #[tokio::test]
+     async fn stream_response_emits_partial_capture_when_body_is_dropped() {
+         let (event_tx, mut event_rx) = mpsc::channel(1);
+diff --git a/proxyapi/src/intercept.rs b/proxyapi/src/intercept.rs
+index 2967be4..ce3d277 100644
+--- a/proxyapi/src/intercept.rs
++++ b/proxyapi/src/intercept.rs
+@@ -26,6 +26,10 @@ type PendingMap = Mutex<HashMap<u64, oneshot::Sender<InterceptDecision>>>;
+ pub enum InterceptDecision {
+     /// Forward the request as captured (or as modified by the UI).
+     Forward,
++    /// Forward HTTP unchanged without retaining headers, queries or bodies in
++    /// the completed HTTP flow. Status, byte count and cancellation still emit.
++    /// This concerns HTTP flows, not a tunnel or upgraded protocol's frames.
++    ForwardWithoutHttpCapture,
+     /// Forward the request with modifications applied by the UI.
+     Modified {
+         method: String,

@@ -11,6 +11,7 @@ use futures_util::StreamExt;
 use proxyapi::{BodyFrame, InterceptDecision, ProxyBody, ProxyEvent};
 use proxyapi_models::{BodyMetadata, HeaderBlock, HeaderField, ProxiedRequest, ProxiedResponse};
 use std::{
+    borrow::Cow,
     collections::HashMap,
     io::Seek,
     net::IpAddr,
@@ -47,6 +48,73 @@ pub struct Runtime {
     log: Mutex<()>,
     hits: AtomicU64,
     misses: AtomicU64,
+}
+
+fn log_target<'a>(uri: &http::Uri, target: &'a str) -> Cow<'a, str> {
+    // A signed query is a credential even when the request has no Authorization
+    // header. Keep it out of the persistent proxy request log.
+    let authority = uri.authority().map(http::uri::Authority::as_str);
+    if let Some((_, host)) = authority.and_then(|value| value.rsplit_once('@')) {
+        return Cow::Owned(match uri.scheme_str() {
+            Some(scheme) => format!("{scheme}://{host}{}", uri.path()),
+            None => format!("{host}{}", uri.path()),
+        });
+    }
+    if uri.query().is_some() {
+        let host = uri
+            .host()
+            .unwrap_or_default()
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        if matches!(
+            host.as_str(),
+            "api.github.com"
+                | "uploads.github.com"
+                | "release-assets.githubusercontent.com"
+                | "pkg-containers.githubusercontent.com"
+        ) || host.ends_with(".actions.githubusercontent.com")
+            || host.ends_with(".blob.core.windows.net")
+        {
+            return Cow::Borrowed(target.split_once('?').map_or(target, |(path, _)| path));
+        }
+    }
+    Cow::Borrowed(target)
+}
+
+#[cfg(test)]
+mod log_target_tests {
+    use super::log_target;
+
+    #[test]
+    fn github_and_blob_credentials_do_not_enter_proxy_logs() {
+        for target in [
+            "https://api.github.com/repos/ArchiveBox/ArchiveBox/actions/runs?token=not-a-secret",
+            "https://uploads.github.com/repos/ArchiveBox/ArchiveBox/releases/7/assets?token=not-a-secret",
+            "https://release-assets.githubusercontent.com/archive.zip?token=not-a-secret",
+            "https://pkg-containers.githubusercontent.com/blobs/sha256:42?token=not-a-secret",
+            "https://token.actions.githubusercontent.com/_services/token?token=not-a-secret",
+            "https://results-receiver.actions.githubusercontent.com/twirp/ListArtifacts?token=not-a-secret",
+            "https://productionresultssa0.blob.core.windows.net/actions-results/archive.zip?sig=not-a-secret",
+            "https://API.GITHUB.COM./path?token=not-a-secret",
+        ] {
+            let uri = target.parse().unwrap();
+            assert_eq!(log_target(&uri, target), target.split_once('?').unwrap().0);
+        }
+    }
+
+    #[test]
+    fn url_userinfo_does_not_enter_proxy_logs() {
+        let target = "https://user:not-a-secret@github.com:443/repo?token=not-a-secret";
+        let uri = target.parse().unwrap();
+        assert_eq!(log_target(&uri, target), "https://github.com:443/repo");
+    }
+
+    #[test]
+    fn public_vendor_generation_stays_visible() {
+        let target = "https://storage.googleapis.com/chrome-for-testing-public/157.0.8103.38/linux64/chrome-linux64.zip?generation=1793667047341974";
+        let uri = target.parse().unwrap();
+        assert_eq!(log_target(&uri, target), target);
+    }
 }
 
 impl Runtime {
@@ -255,6 +323,7 @@ impl Runtime {
         request: &ProxiedRequest,
     ) -> Result<InterceptDecision> {
         let uri = request.uri().to_string();
+        let log_uri = log_target(request.uri(), &uri);
         let method = request.method().as_str();
         let source = if worker { "worker" } else { "visitor" };
         let policy = self.policy(worker);
@@ -302,6 +371,21 @@ impl Runtime {
         if self.skips_lookup(request) {
             return Ok(if policy == "offline" {
                 block(504, "Archive replay miss")
+            } else if !self.args.record
+                && !self.args.replay
+                && request.method() != "CONNECT"
+                && !request.headers().contains_key("upgrade")
+                && self.excluded(request)
+            {
+                // This request cannot produce a capture or be reused. Keep the
+                // upstream exchange, but do not open a response capture file.
+                tracing::info!(
+                    flow_id = id,
+                    source,
+                    method,
+                    "Forwarding HTTP request without capture"
+                );
+                InterceptDecision::ForwardWithoutHttpCapture
             } else {
                 InterceptDecision::Forward
             });
@@ -323,7 +407,7 @@ impl Runtime {
                 .fetch_add(1, Ordering::Relaxed);
             }
             if let Some(hit) = hit {
-                tracing::info!("HIT {source} {id} {method} {uri}");
+                tracing::info!("HIT {source} {id} {method} {log_uri}");
                 return replay(hit, method, "disk cache");
             }
         }
@@ -365,7 +449,7 @@ impl Runtime {
                         })
                     };
                 if let Some(hit) = hit {
-                    tracing::info!("ARCHIVE {source} {id} {method} {uri}");
+                    tracing::info!("ARCHIVE {source} {id} {method} {log_uri}");
                     return replay(hit, method, &replay_source);
                 }
             }
@@ -406,7 +490,7 @@ impl Runtime {
                     return Ok(block(status, "Upstream response incomplete"));
                 }
                 if let Some(hit) = self.get(&key, false, request).await? {
-                    tracing::info!("HIT {source} {id} {method} {uri}");
+                    tracing::info!("HIT {source} {id} {method} {log_uri}");
                     return replay(hit, method, "disk cache");
                 }
                 if outcome != Outcome::Cancelled || cancelled {
@@ -420,7 +504,7 @@ impl Runtime {
             }
         }
         tracing::info!(
-            "{} {source} {id} {method} {uri}",
+            "{} {source} {id} {method} {log_uri}",
             if policy == "offline" { "BLOCK" } else { "MISS" }
         );
         Ok(if policy == "offline" {
@@ -482,7 +566,7 @@ impl Runtime {
                         }
                         tracing::warn!(
                             "Capture incomplete or exceeded body limit: {source} {id} {method} {}",
-                            request.uri()
+                            log_target(request.uri(), &request.uri().to_string())
                         );
                     } else if let Some(file) = body_file
                         && self.args.cache
@@ -522,7 +606,7 @@ impl Runtime {
                             "{} {source} {id} {status} {} {}",
                             if stored { "STORED" } else { "UNCACHED" },
                             request.method(),
-                            request.uri()
+                            log_target(request.uri(), &request.uri().to_string())
                         );
                         return Ok(stored);
                     }
