@@ -1,7 +1,7 @@
 //! Public command line and environment settings shared by both native listeners.
 use anyhow::{Context, Result, bail};
 use clap::{Arg, ArgAction, ArgGroup, Command};
-use proxyapi::{FlowFilter, RouteRules};
+use proxyapi::{FlowFilter, RouteRules, UpstreamProxyConfig};
 use serde::Deserialize;
 use std::{
     fs,
@@ -53,6 +53,8 @@ pub struct Args {
     pub worker_bind: String,
     pub worker_port: u16,
     pub worker_proxy: String,
+    pub upstream_proxy: Option<UpstreamProxyConfig>,
+    pub upstream_ca: Option<PathBuf>,
     pub body_limit: u64,
     pub install_ca: Option<Option<PathBuf>>,
     pub export_ca: Option<PathBuf>,
@@ -135,6 +137,20 @@ fn argv(value: &str) -> Result<Vec<String>> {
     Ok(command)
 }
 
+fn parse_upstream_proxy(value: &str) -> Result<UpstreamProxyConfig> {
+    let invalid = "--upstream-proxy requires http://HOST:PORT or socks5://HOST:PORT without credentials or a path";
+    let uri: http::Uri = value.parse().context(invalid)?;
+    anyhow::ensure!(
+        uri.authority()
+            .is_some_and(|authority| !authority.as_str().contains('@'))
+            && uri.query().is_none()
+            && matches!(uri.path(), "/" | "")
+            && uri.port_u16().is_some_and(|port| port != 0),
+        "{invalid}"
+    );
+    value.parse().map_err(|_| anyhow::anyhow!(invalid))
+}
+
 fn help(name: &str) -> &'static str {
     match name {
         "bind" => "Listen on this address (default: 127.0.0.1)",
@@ -163,6 +179,10 @@ fn help(name: &str) -> &'static str {
         "worker-bind" => "Capture listener address (default: 127.0.0.1)",
         "worker-port" => "Capture listener port (default: 8082)",
         "worker-proxy" => "Capture proxy URL reachable by hook processes",
+        "upstream-proxy" => "Chain HTTP and SOCKS5 listeners through an upstream proxy",
+        "upstream-ca" => {
+            "Trust this PEM CA in addition to public roots for the upstream connection"
+        }
         "body-limit" => "Maximum captured response size (default: 64 MiB)",
         "verbose" => "Show request and connection logs",
         "interface" => "Display traffic using terminal or tui (default: terminal)",
@@ -244,6 +264,8 @@ impl Args {
             ("worker-bind", Some("127.0.0.1".into())),
             ("worker-port", Some("8082".into())),
             ("worker-proxy", None),
+            ("upstream-proxy", None),
+            ("upstream-ca", None),
             ("body-limit", Some("67108864".into())),
         ]
         .into_iter()
@@ -457,6 +479,14 @@ impl Args {
             worker_bind: required("worker-bind")?,
             worker_port: required("worker-port")?.parse()?,
             worker_proxy: value("worker-proxy").unwrap_or_default(),
+            upstream_proxy: value("upstream-proxy")
+                .filter(|_| !early)
+                .map(|value| parse_upstream_proxy(&value))
+                .transpose()?,
+            upstream_ca: value("upstream-ca")
+                .filter(|_| !early)
+                .map(|path| absolute(Path::new(&path)))
+                .transpose()?,
             body_limit: required("body-limit")?.parse()?,
             install_ca,
             export_ca,
@@ -502,6 +532,15 @@ impl Args {
         {
             bail!("Use positive cache limits and ports between 1 and 65535");
         }
+        // Some transports do not use Proxelar's upstream TCP connector.
+        anyhow::ensure!(
+            args.upstream_proxy.is_none() || matches!(args.mode.as_str(), "forward" | "socks5"),
+            "--upstream-proxy requires --http or --socks"
+        );
+        anyhow::ensure!(
+            args.upstream_ca.is_none() || args.upstream_proxy.is_some(),
+            "--upstream-ca requires --upstream-proxy"
+        );
         if args.port == args.worker_port && args.bind == args.worker_bind {
             bail!("Use distinct visitor and worker listener addresses");
         }
@@ -682,4 +721,27 @@ pub fn startup(args: &Args, proxy: &str, ca_dir: &Path) {
         lines.push(format!("Trust HTTPS certificates: {command}"));
     }
     println!("{}\n", lines.join("\n"));
+}
+
+#[cfg(test)]
+mod upstream_tests {
+    use super::parse_upstream_proxy;
+
+    #[test]
+    fn upstream_proxy_accepts_only_an_uncredentialed_proxy_endpoint() {
+        for good in ["http://localhost:3128", "socks5://[::1]:1080"] {
+            assert!(parse_upstream_proxy(good).is_ok(), "{good}");
+        }
+        for bad in [
+            "localhost:3128",
+            "http://localhost",
+            "http://localhost:0",
+            "https://localhost:3128",
+            "http://localhost:3128/api",
+            "http://localhost:3128/?test",
+            "http://fixture:fixture@localhost:3128",
+        ] {
+            assert!(parse_upstream_proxy(bad).is_err(), "{bad}");
+        }
+    }
 }
