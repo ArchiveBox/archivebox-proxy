@@ -1,0 +1,20 @@
+src/archivebox_proxy/engine/cache.rs
+  h_923c208e183a7b 3,423-496
+src/archivebox_proxy/engine/cache_tests.rs
+  h_923c208e183a7b 551-633
+src/archivebox_proxy/engine/runtime.rs
+  h_923c208e183a7b 163-178,335-351
+tests/test_cache_live.py
+  h_923c208e183a7b 587-667
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "f19e62b9ef32890cbb37c7b346c273cdbc41f085",
+  "prompts": {},
+  "humans": {
+    "h_923c208e183a7b": {
+      "author": "Nick Sweeting <git@sweeting.me>"
+    }
+  }
+}
