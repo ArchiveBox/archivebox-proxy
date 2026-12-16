@@ -133,6 +133,16 @@ impl Runtime {
         fields: &[(String, String)],
         size: u64,
     ) -> Result<bool> {
+        // A chained proxy can report a transport failure in a complete HTTP
+        // response. Replaying that error would hide recovery of the origin.
+        if self.args.upstream_proxy.is_some()
+            && fields.iter().any(|(name, value)| {
+                name.eq_ignore_ascii_case("x-proxelar-proxy-error")
+                    || (name.eq_ignore_ascii_case("x-archivebox-proxy-cache") && value == "ERROR")
+            })
+        {
+            return Ok(false);
+        }
         let Some(filter) = &self.args.cache_filter else {
             return Ok(true);
         };

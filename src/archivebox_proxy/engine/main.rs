@@ -10,7 +10,7 @@ use archivebox_proxy_engine::{
 };
 use proxyapi::{
     CaptureCompletion, DnsConfig, InterceptConfig, InterceptDecision, Proxy, ProxyConfig,
-    ProxyMode, UpstreamTlsConfig, WireGuardConfig,
+    ProxyMode, WireGuardConfig,
 };
 use std::{
     fs::{self, File, OpenOptions},
@@ -328,7 +328,7 @@ async fn run() -> Result<()> {
             mode,
             event_tx: events_tx,
             ca_dir: ca_dir.clone(),
-            upstream_tls: UpstreamTlsConfig::default(),
+            upstream_tls: args.upstream_tls.clone(),
             intercept: Some(intercept),
             body_capture_limit: Some(usize::try_from(args.body_limit)?),
             replay_rx: if tui && !worker {
@@ -339,6 +339,12 @@ async fn run() -> Result<()> {
         })
         .with_body_capture_directory(Some(args.data.clone()))
         .with_capture_completion(Some(capture_completion.clone()));
+        // Both listeners can fetch a cache miss. Proxelar opens these sockets
+        // itself, so setting HTTPS_PROXY on the client alone cannot route them.
+        let proxy = match &args.upstream_proxy {
+            Some(upstream) => proxy.with_upstream_proxy(upstream.clone()),
+            None => proxy,
+        };
         let proxy = match &args.route_rules {
             Some(rules) => proxy.with_route_rules(Arc::clone(rules)),
             None => proxy,

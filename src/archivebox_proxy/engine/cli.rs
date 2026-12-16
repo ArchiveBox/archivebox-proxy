@@ -1,7 +1,7 @@
 //! Public command line and environment settings shared by both native listeners.
 use anyhow::{Context, Result, bail};
 use clap::{Arg, ArgAction, ArgGroup, Command};
-use proxyapi::{FlowFilter, RouteRules};
+use proxyapi::{FlowFilter, RouteRules, UpstreamProxyConfig, UpstreamTlsConfig};
 use serde::Deserialize;
 use std::{
     fs,
@@ -26,6 +26,8 @@ pub struct Args {
     pub bind: String,
     pub port: u16,
     pub target: Option<String>,
+    pub upstream_proxy: Option<UpstreamProxyConfig>,
+    pub upstream_tls: UpstreamTlsConfig,
     pub wireguard_endpoint: Option<String>,
     pub dns_upstream: String,
     pub data: PathBuf,
@@ -140,6 +142,10 @@ fn help(name: &str) -> &'static str {
         "bind" => "Listen on this address (default: 127.0.0.1)",
         "port" => "Listen on this port (default: 8080)",
         "target" => "Upstream URL for --reverse, or HOST:PORT for --udp",
+        "upstream-proxy" => {
+            "Forward outbound HTTP requests through an HTTP CONNECT or SOCKS5 proxy"
+        }
+        "upstream-tls" => "Upstream TLS trust (default, default+ca:PATH or ca-only:PATH)",
         "wireguard-endpoint" => "Address your WireGuard client connects to",
         "dns-upstream" => "DNS resolver (default: 1.1.1.1:53)",
         "archivebox-dir" => "Capture visits in this initialized ArchiveBox collection",
@@ -222,6 +228,8 @@ impl Args {
             ("bind", Some("127.0.0.1".into())),
             ("port", Some("8080".into())),
             ("target", None),
+            ("upstream-proxy", None),
+            ("upstream-tls", Some("default".into())),
             ("wireguard-endpoint", None),
             ("dns-upstream", Some("1.1.1.1:53".into())),
             ("archivebox-dir", None),
@@ -417,6 +425,14 @@ impl Args {
             bind: required("bind")?,
             port: required("port")?.parse()?,
             target: value("target"),
+            upstream_proxy: value("upstream-proxy")
+                .map(|s| s.parse().map_err(anyhow::Error::msg))
+                .transpose()
+                .context("--upstream-proxy")?,
+            upstream_tls: required("upstream-tls")?
+                .parse()
+                .map_err(anyhow::Error::msg)
+                .context("--upstream-tls")?,
             wireguard_endpoint: value("wireguard-endpoint"),
             dns_upstream: required("dns-upstream")?,
             data,
@@ -466,6 +482,10 @@ impl Args {
                 .map(|path| absolute(Path::new(path)))
                 .transpose()?,
         };
+        anyhow::ensure!(
+            !matches!(args.upstream_tls, UpstreamTlsConfig::Insecure),
+            "--upstream-tls requires a trusted CA"
+        );
         if early {
             return Ok(args);
         }
