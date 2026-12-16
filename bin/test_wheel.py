@@ -55,6 +55,11 @@ def main():
             for key, value in os.environ.items()
             if not key.startswith("PROXY_")
         }
+        # Keep the installed wheel's TLS and cache checks local while routing
+        # the cold request through the shared CI proxy on every platform.
+        if ca_file := env.get("ARCHIVEBOX_PROXY_CA_CERT"):
+            env["PROXY_UPSTREAM_PROXY"] = env["HTTPS_PROXY"]
+            env["PROXY_UPSTREAM_TLS"] = f"ca-only:{ca_file}"
         env.pop("ARCHIVEBOX_DATA", None)
         env.pop("WIREGUARD_ENDPOINT", None)
         env.pop("ARCHIVEBOX_PROXY_BACKEND_TOKEN", None)

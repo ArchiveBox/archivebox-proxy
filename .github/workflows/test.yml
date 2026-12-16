@@ -8,6 +8,7 @@ on:
 
 permissions:
   contents: read
+  id-token: write
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -18,6 +19,15 @@ jobs:
     runs-on: ubuntu-26.04
     timeout-minutes: 20
     steps:
+      - name: Set up archivebox-proxy
+        if: github.repository == 'ArchiveBox/archivebox-proxy' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        uses: ArchiveBox/monorepo/.github/actions/setup-archivebox-proxy@f91164d859e94809c97b1df8d0d45bac01fb89d3
+        with:
+          proxy: ${{ vars.ARCHIVEBOX_PROXY_TAILNET_URL }}
+          ca: ${{ vars.ARCHIVEBOX_PROXY_CA }}
+          tailscale-tags: ${{ vars.ARCHIVEBOX_PROXY_TAILSCALE_TAGS }}
+          tailscale-client-id: ${{ vars.ARCHIVEBOX_PROXY_TAILSCALE_CLIENT_ID }}
+          tailscale-audience: ${{ vars.ARCHIVEBOX_PROXY_TAILSCALE_AUDIENCE }}
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
@@ -33,10 +43,15 @@ jobs:
         # These packages come from Ubuntu. Unrelated preinstalled repositories
         # (e.g. Microsoft's returning 403) must not block their index refresh.
         run: |
-          sudo apt-get update -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-
-          sudo apt-get install -y clang cmake libclang-dev pkg-config
+          sudo --preserve-env=http_proxy,https_proxy,no_proxy,APT_CONFIG apt-get update -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-
+          sudo --preserve-env=http_proxy,https_proxy,no_proxy,APT_CONFIG apt-get install -y clang cmake libclang-dev pkg-config
       - name: Build pinned Proxelar engine
         run: |
+          if [[ -n "${ARCHIVEBOX_PROXY_CA_CERT:-}" ]]; then
+            export CARGO_HTTP_CAINFO="$SSL_CERT_FILE"
+            sudo install -m 0644 "$ARCHIVEBOX_PROXY_CA_CERT" /usr/local/share/ca-certificates/archivebox-proxy.crt
+            sudo update-ca-certificates
+          fi
           uv run python bin/build_engine.py --fmt
           uv run python bin/build_engine.py --locked
           uv run python bin/build_engine.py --locked --clippy
@@ -45,6 +60,10 @@ jobs:
         run: |
           uv sync --locked
           uv run ruff check .
+          if [[ -n "${ARCHIVEBOX_PROXY_CA_CERT:-}" ]]; then
+            export PROXY_UPSTREAM_PROXY="$HTTPS_PROXY"
+            export PROXY_UPSTREAM_TLS="ca-only:$ARCHIVEBOX_PROXY_CA_CERT"
+          fi
           uv run pytest -v
 
   container:
@@ -59,11 +78,41 @@ jobs:
       PLUGINS: screenshot,title,headers
       PROXY_PERSONA: Default
     steps:
+      - name: Set up archivebox-proxy
+        if: github.repository == 'ArchiveBox/archivebox-proxy' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        uses: ArchiveBox/monorepo/.github/actions/setup-archivebox-proxy@f91164d859e94809c97b1df8d0d45bac01fb89d3
+        with:
+          proxy: ${{ vars.ARCHIVEBOX_PROXY_TAILNET_URL }}
+          ca: ${{ vars.ARCHIVEBOX_PROXY_CA }}
+          tailscale-tags: ${{ vars.ARCHIVEBOX_PROXY_TAILSCALE_TAGS }}
+          tailscale-client-id: ${{ vars.ARCHIVEBOX_PROXY_TAILSCALE_CLIENT_ID }}
+          tailscale-audience: ${{ vars.ARCHIVEBOX_PROXY_TAILSCALE_AUDIENCE }}
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
       - name: Validate and start the complete deployment
         run: |
+          if [[ -n "${ARCHIVEBOX_PROXY_CA_CERT:-}" ]]; then
+            # Keep the deployment's CA and cache independent. Only its misses
+            # go to the shared cache, which must present a certificate it signed.
+            cat > docker-compose.override.yml <<'COMPOSE'
+          secrets:
+            ca-bundle:
+              file: ${SSL_CERT_FILE:?}
+          services:
+            archivebox:
+              build: &build
+                args: [HTTP_PROXY, HTTPS_PROXY, NO_PROXY, http_proxy, https_proxy, no_proxy]
+                secrets: [ca-bundle]
+            proxy:
+              build: *build
+              environment:
+                PROXY_UPSTREAM_PROXY: ${HTTPS_PROXY:?}
+                PROXY_UPSTREAM_TLS: ca-only:/run/ci-proxy.crt
+              volumes:
+                - ${ARCHIVEBOX_PROXY_CA_CERT:?}:/run/ci-proxy.crt:ro
+          COMPOSE
+          fi
           docker compose config --quiet
           docker compose up -d --build --wait --wait-timeout 120
           curl --fail --silent --show-error http://localhost:18800/health/ | grep -qx OK
@@ -72,8 +121,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          # Use our own HTTPS page so
-          # Hacker News rate limits cannot prevent the first navigation.
+          # Use our own page for the concurrent wheel and container navigations.
           curl --compressed --noproxy '' --fail --silent --show-error --max-time 30 --cacert /tmp/proxy-ca.pem --proxy socks5h://127.0.0.1:18880 -H 'Accept-Encoding: gzip, deflate, br, zstd' -H 'Sec-Fetch-Mode: navigate' -H 'Sec-Fetch-Dest: document' https://archivebox.io/ -o /tmp/first.html
           # Observe the asynchronous store before the one warm-cache request.
           for _ in {1..100}; do

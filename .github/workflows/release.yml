@@ -13,6 +13,7 @@ on:
 
 permissions:
   contents: read
+  id-token: write
 
 concurrency:
   # New pushes replace obsolete builds, while an authorized upload can finish
@@ -44,6 +45,15 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 35
     steps:
+      - name: Set up archivebox-proxy
+        if: github.repository == 'ArchiveBox/archivebox-proxy' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        uses: ArchiveBox/monorepo/.github/actions/setup-archivebox-proxy@f91164d859e94809c97b1df8d0d45bac01fb89d3
+        with:
+          proxy: ${{ vars.ARCHIVEBOX_PROXY_TAILNET_URL }}
+          ca: ${{ vars.ARCHIVEBOX_PROXY_CA }}
+          tailscale-tags: ${{ vars.ARCHIVEBOX_PROXY_TAILSCALE_TAGS }}
+          tailscale-client-id: ${{ vars.ARCHIVEBOX_PROXY_TAILSCALE_CLIENT_ID }}
+          tailscale-audience: ${{ vars.ARCHIVEBOX_PROXY_TAILSCALE_AUDIENCE }}
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
@@ -62,9 +72,19 @@ jobs:
           MANYLINUX_IMAGE: ${{ matrix.image }}
           WHEEL_ARCHITECTURE: ${{ matrix.architecture }}
         run: |
-          docker run --rm -v "$PWD:/project" -w /project \
+          proxy=()
+          if [[ -n "${ARCHIVEBOX_PROXY_CA_CERT:-}" ]]; then
+            proxy=(--network host -e HTTP_PROXY -e HTTPS_PROXY -e http_proxy -e https_proxy -e NO_PROXY -e no_proxy
+              -v "$ARCHIVEBOX_PROXY_CA_CERT:/etc/pki/ca-trust/source/anchors/ci-proxy.crt:ro"
+              -e ARCHIVEBOX_PROXY_CA_CERT=/etc/pki/ca-trust/source/anchors/ci-proxy.crt)
+          fi
+          docker run --rm "${proxy[@]}" -v "$PWD:/project" -w /project \
             -e WHEEL_ARCHITECTURE -e CARGO_TARGET_DIR=/tmp/target \
             "$MANYLINUX_IMAGE" bash -euo pipefail -c '
+              if [[ -n "${ARCHIVEBOX_PROXY_CA_CERT:-}" ]]; then
+                update-ca-trust
+                export SSL_CERT_FILE=/etc/pki/tls/certs/ca-bundle.crt CARGO_HTTP_CAINFO=/etc/pki/tls/certs/ca-bundle.crt
+              fi
               dnf install -y clang clang-devel cmake git
               curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none --profile minimal
               export PATH="/root/.cargo/bin:$PATH"
@@ -80,6 +100,9 @@ jobs:
           WHEEL_ARCHITECTURE: ${{ matrix.architecture }}
           MACOSX_DEPLOYMENT_TARGET: "11.0"
         run: |
+          if [[ -n "${ARCHIVEBOX_PROXY_CA_CERT:-}" ]]; then
+            export CARGO_HTTP_CAINFO="$SSL_CERT_FILE"
+          fi
           uv run --no-project python bin/build_wheel.py --out-dir "$RUNNER_TEMP/native-wheel"
           uvx --from delocate==0.13.0 delocate-wheel --require-archs "$WHEEL_ARCHITECTURE" --wheel-dir dist "$RUNNER_TEMP/native-wheel"/*.whl
           uv venv --python 3.13 "$RUNNER_TEMP/wheel-test"
