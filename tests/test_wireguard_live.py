@@ -50,8 +50,9 @@ def test_wireguard_https_verifies_hostname_and_reuses_cache(tmp_path):
                 "lscr.io/linuxserver/wireguard:1.0.20260223-r0-ls131",
             ],
             check=True,
-            capture_output=True,
-            text=True,
+            # Docker reports pull and startup failures on stderr. Let pytest
+            # show the daemon's explanation alongside the exit status.
+            stdout=subprocess.DEVNULL,
         )
         # wg-quick installs the real kernel interface and policy routes. Wait
         # for that setup, then require the first HTTPS request to work outright.
