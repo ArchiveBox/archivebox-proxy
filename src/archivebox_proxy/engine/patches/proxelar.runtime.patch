@@ -61,3 +61,21 @@ index 921b588..758b34a 100644
          send_request_complete(&self.event_tx, id, request, response, true, None);
      }
  }
+@@ -1920,8 +1920,16 @@
+     async fn handle_response(
+         &mut self,
+         _ctx: &HttpContext,
+-        response: ProxyResponse,
++        mut response: ProxyResponse,
+     ) -> ProxyResponse {
++        // These headers describe the serving ArchiveBox instance. A hit
++        // upstream is a miss here. Strip its markers before both capture and
++        // delivery, retaining transport errors so they are never cached.
++        response.head.headers.remove("x-archivebox-proxy-source");
++        if response.headers().get("x-archivebox-proxy-cache") != Some(b"ERROR") {
++            response.head.headers.remove("x-archivebox-proxy-cache");
++        }
++
+         let response = match response_from_protocol(response) {
+             Ok(response) => response,
+             Err(error) => {

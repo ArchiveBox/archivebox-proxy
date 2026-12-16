@@ -57,7 +57,12 @@ async def fetch(proxy):
 
 def test_http3_capture_and_replay(tmp_path):
     proxy = Proxy(
-        tmp_path / "h3", "--mode", "reverse", "--target", "https://cloudflare-quic.com"
+        tmp_path / "h3",
+        "--mode",
+        "reverse",
+        "--target",
+        "https://cloudflare-quic.com",
+        direct=True,
     )
     try:
         headers, content = asyncio.run(fetch(proxy))
@@ -79,6 +84,7 @@ def test_cancelled_http3_streams_do_not_stop_proxy(tmp_path):
         "reverse",
         "--target",
         "https://cloudflare-quic.com",
+        direct=True,
     )
 
     async def cancel_requests():

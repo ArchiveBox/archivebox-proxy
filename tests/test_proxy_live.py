@@ -2,6 +2,7 @@
 
 import errno
 import json
+import os
 import socket
 import sqlite3
 import subprocess
@@ -31,7 +32,13 @@ def port(*, exclude=None):
 
 
 class Proxy:
-    def __init__(self, data, *extra, env=None, listen_port=None):
+    def __init__(self, data, *extra, env=None, listen_port=None, direct=False):
+        # Only loopback origins, live timing and QUIC tests need direct
+        # sockets. Replayed streams lose their pacing and CONNECT is TCP only.
+        if direct:
+            env = dict(os.environ if env is None else env)
+            env.pop("PROXY_UPSTREAM_PROXY", None)
+            env.pop("PROXY_UPSTREAM_TLS", None)
         self.data, self.port = data, listen_port or port()
         self.worker = port(exclude=self.port)
         log_path = data.parent / (data.name + ".log")
@@ -322,3 +329,34 @@ def test_live_npr_feed_with_connection_transfer_encoding(tmp_path):
                 assert client.recv(4096).startswith(b"HTTP/1.1 400 ")
     finally:
         proxy.close()
+
+
+def test_upstream_cache_hit_populates_both_listeners_without_leaking_markers(tmp_path):
+    # An offline upstream can only answer from its own store. A direct fetch
+    # of the public URL would leave no HIT in the upstream log.
+    url = "https://archivebox.io/"
+    upstream = Proxy(tmp_path / "upstream", "--worker-policy", "offline")
+    try:
+        _, original = upstream.fetch(url)
+        upstream.wait_stored(url)
+        proxy = Proxy(
+            tmp_path / "client",
+            "--upstream-proxy",
+            f"http://127.0.0.1:{upstream.worker}",
+            "--upstream-tls",
+            f"ca-only:{upstream.data}/ca/proxelar-ca.pem",
+        )
+        try:
+            fields, first = proxy.fetch(url)
+            assert first == original and b"<title>ArchiveBox</title>" in first
+            assert b"x-archivebox-proxy-cache:" not in fields
+            assert b"x-archivebox-proxy-source:" not in fields
+            proxy.wait_stored(url)
+            fields, replayed = proxy.fetch(url, worker=True)
+            assert b"x-archivebox-proxy-cache: HIT" in fields
+            assert replayed == original
+            assert upstream.log_path.read_text().count(" HIT worker ") == 1
+        finally:
+            proxy.close()
+    finally:
+        upstream.close()

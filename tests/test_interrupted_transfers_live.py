@@ -133,7 +133,9 @@ def test_concurrent_prefix_reads_do_not_serialize_after_repeated_cancellation(tm
     class Server(ThreadingHTTPServer):
         request_queue_size = 64
 
-    proxy = Proxy(tmp_path / "response-prefix", "--no-record", "--no-replay")
+    proxy = Proxy(
+        tmp_path / "response-prefix", "--no-record", "--no-replay", direct=True
+    )
     address = f"http://127.0.0.1:{proxy.port}"
     try:
         with Server(("127.0.0.1", 0), Origin) as origin:
@@ -199,15 +201,18 @@ console.log('40 response prefix reads completed');
     with sqlite3.connect(proxy.data / "cache.sqlite3") as db:
         assert db.execute("SELECT count(*) FROM responses").fetchone() == (0,)
     log = proxy.log_path.read_text()
-    assert sum(
-        " MISS visitor " in line and line.endswith(f" GET {url}")
-        for line in log.splitlines()
-    ) == 40
+    assert (
+        sum(
+            " MISS visitor " in line and line.endswith(f" GET {url}")
+            for line in log.splitlines()
+        )
+        == 40
+    )
     assert log.count("Capture incomplete") >= 2
 
 
 def test_slow_responses_do_not_block_other_requests_to_the_same_origin(tmp_path):
-    proxy = Proxy(tmp_path / "busy-origin", "--no-record", "--no-replay")
+    proxy = Proxy(tmp_path / "busy-origin", "--no-record", "--no-replay", direct=True)
     downloads = []
     responses = []
     try:
@@ -271,7 +276,9 @@ def curl(proxy, url):
 
 @pytest.mark.parametrize("method", ["GET", "POST"])
 def test_cancelled_http2_leader_before_headers_releases_followers(tmp_path, method):
-    proxy = Proxy(tmp_path / "before-headers", "--no-record", "--no-replay")
+    proxy = Proxy(
+        tmp_path / "before-headers", "--no-record", "--no-replay", direct=True
+    )
     url = "https://httpbingo.org/delay/3?cancel-before-headers=1"
     command = curl(proxy, url) + ["--http2", "--request", method]
     if method == "POST":
@@ -336,7 +343,7 @@ def test_cancelled_http2_leader_before_headers_releases_followers(tmp_path, meth
 
 
 def test_cancelled_cold_leader_releases_follower_without_caching_prefix(tmp_path):
-    proxy = Proxy(tmp_path / "leader", "--no-record", "--no-replay")
+    proxy = Proxy(tmp_path / "leader", "--no-record", "--no-replay", direct=True)
     url = "https://httpbingo.org/drip?duration=3&numbytes=600&delay=0"
     children = []
     try:
@@ -398,7 +405,7 @@ def test_cancelled_cold_leader_releases_follower_without_caching_prefix(tmp_path
 
 
 def test_cancelled_pending_followers_leave_leader_and_cache_usable(tmp_path):
-    proxy = Proxy(tmp_path / "followers", "--no-record", "--no-replay")
+    proxy = Proxy(tmp_path / "followers", "--no-record", "--no-replay", direct=True)
     url = "https://httpbingo.org/delay/3?cancelled-followers=1"
     children = []
     try:
@@ -640,7 +647,7 @@ def test_truncated_origin_is_not_retried_by_every_waiting_client(tmp_path):
 
 
 def test_shutdown_releases_pending_cache_lookups(tmp_path):
-    proxy = Proxy(tmp_path / "shutdown", "--no-record", "--no-replay")
+    proxy = Proxy(tmp_path / "shutdown", "--no-record", "--no-replay", direct=True)
     url = "https://httpbingo.org/delay/10?shutdown=1"
     children = []
     try:

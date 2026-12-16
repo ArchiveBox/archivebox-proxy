@@ -95,10 +95,11 @@ jobs:
           if [[ -n "${ARCHIVEBOX_PROXY_CA_CERT:-}" ]]; then
             # Keep the deployment's CA and cache independent. Only its misses
             # go to the shared cache, which must present a certificate it signed.
+            cp "$SSL_CERT_FILE" .github/ca-bundle.crt
             cat > docker-compose.override.yml <<'COMPOSE'
           secrets:
             ca-bundle:
-              file: ${SSL_CERT_FILE:?}
+              file: .github/ca-bundle.crt
           services:
             archivebox:
               build: &build

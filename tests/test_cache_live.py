@@ -36,7 +36,7 @@ def test_cache_respect_headers_filter_refreshes_old_metadata_only(tmp_path):
             hit = b"x-archivebox-proxy-cache: HIT"
             data = tmp_path / "cache"
             args = ("--no-record", "--no-replay", "--cache-ttl", "259200")
-            proxy = Proxy(data, *args)
+            proxy = Proxy(data, *args, direct=True)
             try:
                 for url, body in ((index, b"old-index"), (wheel, b"old-wheel")):
                     assert proxy.fetch(url)[1] == body
@@ -56,7 +56,7 @@ def test_cache_respect_headers_filter_refreshes_old_metadata_only(tmp_path):
                     }
                 )
             )
-            proxy = Proxy(data, *args, "--rules", str(rules))
+            proxy = Proxy(data, *args, "--rules", str(rules), direct=True)
             try:
                 fields, body = proxy.fetch(index)
                 assert body == b"new-index" and hit not in fields
@@ -266,9 +266,17 @@ def test_failed_origin_releases_concurrent_cache_waiters(tmp_path):
     # even when the public expired.badssl.com endpoint is unreachable.
     with (
         closing(
-            Proxy(tmp_path / "origin", "--reverse", "--target", "https://archivebox.io")
+            Proxy(
+                tmp_path / "origin",
+                "--reverse",
+                "--target",
+                "https://archivebox.io",
+                direct=True,
+            )
         ) as origin,
-        closing(Proxy(tmp_path / "failure", "--no-record", "--no-replay")) as proxy,
+        closing(
+            Proxy(tmp_path / "failure", "--no-record", "--no-replay", direct=True)
+        ) as proxy,
     ):
 
         def fetch(_):
@@ -314,7 +322,7 @@ def test_failed_origin_releases_concurrent_cache_waiters(tmp_path):
     ],
 )
 def test_cancelled_response_finishes_only_known_length(tmp_path, url, finishes):
-    proxy = Proxy(tmp_path / "cancel")
+    proxy = Proxy(tmp_path / "cancel", direct=True)
     try:
         # Both origins really stream for three seconds. SSE has no declared
         # length, so it must remain cancellable. The finite response can finish
@@ -641,7 +649,11 @@ def test_native_replay_refreshes_metadata_after_recording(tmp_path):
             fields, cached = proxy.fetch(url)
             assert b"x-archivebox-proxy-cache: HIT" in fields
             assert cached == original
-        fields, refreshed = proxy.fetch(url, worker=True)
+        # The shared cache keys every header. Use two stable Accept variants
+        # there while refreshing the same local key, which ignores Accept.
+        fields, refreshed = proxy.fetch(
+            url, worker=True, headers={"Accept": "application/json"}
+        )
         assert b"x-archivebox-proxy-cache: HIT" not in fields
         assert json.loads(refreshed)["uuid"] != json.loads(original)["uuid"]
         proxy.wait_stored(url, worker=True)

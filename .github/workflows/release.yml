@@ -49,6 +49,8 @@ jobs:
         if: github.repository == 'ArchiveBox/archivebox-proxy' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
         uses: ArchiveBox/monorepo/.github/actions/setup-archivebox-proxy@f91164d859e94809c97b1df8d0d45bac01fb89d3
         with:
+          # rustup uses the macOS Keychain, as do browsers.
+          browser: ${{ runner.os == 'macOS' }}
           proxy: ${{ vars.ARCHIVEBOX_PROXY_TAILNET_URL }}
           ca: ${{ vars.ARCHIVEBOX_PROXY_CA }}
           tailscale-tags: ${{ vars.ARCHIVEBOX_PROXY_TAILSCALE_TAGS }}
