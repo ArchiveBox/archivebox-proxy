@@ -26,7 +26,8 @@ NAVIGATION = {"Sec-Fetch-Mode": "navigate", "Sec-Fetch-Dest": "document"}
     "archive", [None, "responses", "archivewebpage", "empty", "uncached", "filtered"]
 )
 def test_tui_interception_preserves_cache_and_restores_terminal(tmp_path, archive):
-    listener, worker = port(), port()
+    listener = port()
+    worker = port(exclude=listener)
     data = tmp_path / "proxy"
     command = [
         "uv",
