@@ -547,7 +547,7 @@ impl Runtime {
                         && self.policy(worker) != "offline"
                         && !self.excluded(&request)
                     {
-                        let fields = cache::headers(response.headers());
+                        let mut fields = cache::headers(response.headers());
                         let status = response.status().as_u16();
                         if !self.cache_matches(
                             &request,
@@ -556,6 +556,22 @@ impl Runtime {
                             response.body_metadata().total_seen as u64,
                         )? {
                             return Ok(false);
+                        }
+                        // A public response can include a per-client cookie. Strip
+                        // it only from the selected disk copy, after the live
+                        // client and cache_filter have seen the original headers.
+                        // The usual private/no-store and expiry checks still apply.
+                        if let Some(filter) = &self.args.cache_strip_set_cookie_filter
+                            && response.headers().contains_key("set-cookie")
+                            && filter.matches(&request, Some(&response), false)
+                            && fields.iter().any(|(name, value)| {
+                                name.eq_ignore_ascii_case("cache-control")
+                                    && value
+                                        .split(',')
+                                        .any(|part| part.trim().eq_ignore_ascii_case("public"))
+                            })
+                        {
+                            fields.retain(|(name, _)| !name.eq_ignore_ascii_case("set-cookie"));
                         }
                         let cache = self.cache.clone();
                         let key = key.clone();

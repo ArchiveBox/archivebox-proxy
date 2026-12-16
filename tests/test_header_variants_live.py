@@ -54,6 +54,59 @@ def test_shared_cache_does_not_reuse_session_or_private_responses(
         proxy.close()
 
 
+def test_public_cache_can_omit_set_cookie_without_changing_live_headers(tmp_path):
+    rules = tmp_path / "rules.json"
+    rules.write_text(
+        json.dumps(
+            {
+                "cache_strip_set_cookie_filter": "method:GET & status:200 & url:scope=packages"
+            }
+        )
+    )
+    proxy = Proxy(
+        tmp_path / "public",
+        "--no-record",
+        "--no-replay",
+        "--worker-policy",
+        "offline",
+        "--cache-respect-headers",
+        "--rules",
+        str(rules),
+    )
+    try:
+
+        def url(scope, policy):
+            return "https://httpbingo.org/response-headers?" + urlencode(
+                {
+                    "scope": scope,
+                    "Cache-Control": policy + ", max-age=604800",
+                    "Set-Cookie": ["first=one", "second=two"],
+                },
+                doseq=True,
+            )
+
+        package = url("packages", "public")
+        fields, body = proxy.fetch(package)
+        assert fields.count(b"set-cookie:") == 2
+        proxy.wait_stored(package)
+        headers, cached = proxy.fetch(package, worker=True)
+        assert b"x-archivebox-proxy-cache: HIT" in headers
+        assert b"set-cookie:" not in headers
+        assert body == cached
+        for excluded in (
+            url("other", "public"),
+            url("packages", "must-revalidate"),
+            url("packages", "private"),
+            url("packages", "public, no-store"),
+        ):
+            fields, _ = proxy.fetch(excluded)
+            assert fields.count(b"set-cookie:") == 2
+            with pytest.raises(AssertionError, match="returned error: 504"):
+                proxy.fetch(excluded, worker=True)
+    finally:
+        proxy.close()
+
+
 @pytest.mark.parametrize("respect_headers", [False, True])
 def test_conditional_get_reuses_cached_response_offline(tmp_path, respect_headers):
     proxy = Proxy(

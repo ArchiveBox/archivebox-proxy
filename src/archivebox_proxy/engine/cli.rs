@@ -17,6 +17,7 @@ struct RulesFile {
     routes: RouteRules,
     cache_filter: Option<String>,
     cache_respect_headers_filter: Option<String>,
+    cache_strip_set_cookie_filter: Option<String>,
 }
 
 #[derive(Debug)]
@@ -49,6 +50,7 @@ pub struct Args {
     pub route_rules: Option<Arc<RouteRules>>,
     pub cache_filter: Option<FlowFilter>,
     pub cache_respect_headers_filter: Option<FlowFilter>,
+    pub cache_strip_set_cookie_filter: Option<FlowFilter>,
     pub hook: Vec<Vec<String>>,
     pub exec: Vec<String>,
     pub archivebox_command: Vec<String>,
@@ -165,7 +167,9 @@ fn help(name: &str) -> &'static str {
             "Comma-separated request headers included in cache keys; '*' matches all end-to-end headers (default: range,accept-encoding,content-type)"
         }
         "cache-exclude" => "Bypass caching for URLs matching this regular expression",
-        "rules" => "Load Proxelar routing rules and an optional cache_filter from a JSON file",
+        "rules" => {
+            "Load Proxelar routing rules, cache_filter, cache_respect_headers_filter and cache_strip_set_cookie_filter from JSON"
+        }
         "worker-bind" => "Capture listener address (default: 127.0.0.1)",
         "worker-port" => "Capture listener port (default: 8082)",
         "worker-proxy" => "Capture proxy URL reachable by hook processes",
@@ -464,6 +468,11 @@ impl Args {
                 .map(|expression| FlowFilter::parse_http_metadata(&expression))
                 .transpose()
                 .context("--rules cache_respect_headers_filter")?,
+            cache_strip_set_cookie_filter: rules
+                .cache_strip_set_cookie_filter
+                .map(|expression| FlowFilter::parse_http_metadata(&expression))
+                .transpose()
+                .context("--rules cache_strip_set_cookie_filter")?,
             hook,
             exec: value("exec")
                 .map(|command| argv(&command))
