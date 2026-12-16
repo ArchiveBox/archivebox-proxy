@@ -59,6 +59,9 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+      - name: Use archivebox-proxy for Docker image pulls
+        if: runner.os == 'Linux' && runner.environment == 'github-hosted' && env.ARCHIVEBOX_PROXY_CA_CERT != ''
+        run: bash .github/setup-docker-proxy.sh
       - uses: astral-sh/setup-uv@cec208311dfd045dd5311c1add060b2062131d57 # v8.0.0
         with:
           version: "0.11.29"
