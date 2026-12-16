@@ -477,15 +477,69 @@ def test_local_replay_failure_does_not_replace_origin_response(tmp_path):
         ).fetchone() == (200,)
 
 
+@pytest.fixture(scope="module")
+def chrome_download(tmp_path_factory):
+    # Fetch Chrome once through the configured CI cache. A hosted runner
+    # received only 79 MB in 30 s over the tailnet. Use the offline listener
+    # as the HTTPS origin so both timed transfers measure the proxy under test.
+    url = "https://storage.googleapis.com/chrome-for-testing-public/157.0.8103.38/linux64/chrome-linux64.zip"
+    upstream = Proxy(
+        tmp_path_factory.mktemp("chrome") / "upstream",
+        "--no-record",
+        "--no-replay",
+        "--body-limit",
+        "1073741824",
+        "--worker-policy",
+        "offline",
+    )
+    try:
+        subprocess.run(
+            [
+                "curl",
+                "--noproxy",
+                "",
+                "--fail",
+                "--silent",
+                "--show-error",
+                "--speed-time",
+                "30",
+                "--speed-limit",
+                "1",
+                "--proxy",
+                f"http://127.0.0.1:{upstream.port}",
+                "--cacert",
+                str(upstream.data / "ca/proxelar-ca.pem"),
+                "--output",
+                "/dev/null",
+                url,
+            ],
+            check=True,
+        )
+        upstream.wait_stored(url)
+        yield url, upstream
+    finally:
+        upstream.close()
+
+
 @pytest.mark.parametrize("cancel", [False, True])
-def test_large_download_and_parallel_replay_use_bounded_memory(tmp_path, cancel):
+def test_large_download_and_parallel_replay_use_bounded_memory(
+    tmp_path, cancel, chrome_download
+):
     import hashlib
     import threading
 
-    url = "https://storage.googleapis.com/chrome-for-testing-public/157.0.8103.38/linux64/chrome-linux64.zip"
+    url, upstream = chrome_download
     digest = "8cdeb344e9b2cefe59f4aea8d1d93d5d93054c03cde217665c16fc1f62e72a66"
     proxy = Proxy(
-        tmp_path / "large", "--no-record", "--no-replay", "--body-limit", "1073741824"
+        tmp_path / "large",
+        "--no-record",
+        "--no-replay",
+        "--body-limit",
+        "1073741824",
+        "--upstream-proxy",
+        f"http://127.0.0.1:{upstream.worker}",
+        "--upstream-tls",
+        f"ca-only:{upstream.data}/ca/proxelar-ca.pem",
     )
     stop = threading.Event()
     samples = []
