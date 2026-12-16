@@ -1,0 +1,19 @@
+tests/test_wireguard_live.py
+  s_14a81addcc3034::t_32b9752e4aa1b4 53-55
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "8b0c97db0f2277b12239b64a9448aa1098c7a02f",
+  "prompts": {},
+  "sessions": {
+    "s_14a81addcc3034": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a272da-a93e-7a50-9678-5a975c6579ff",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Nick Sweeting <git@sweeting.me>"
+    }
+  }
+}
