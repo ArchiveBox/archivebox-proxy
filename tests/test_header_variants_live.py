@@ -420,6 +420,9 @@ def test_respect_headers_bounds_retention_and_old_cache_entries(tmp_path):
         "--cache-respect-headers",
         "--cache-ttl",
         "259200",
+        # The remaining lifetime assertion requires a fresh Date. A shared
+        # replay can already be older than the entire ten-minute lifetime.
+        direct=True,
     )
     try:
         # Turning on HTTP cache restrictions also applies to previously saved

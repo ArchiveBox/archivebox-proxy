@@ -31,6 +31,10 @@ def test_cancelled_manifest_reader_leaves_complete_offline_response(tmp_path):
     url = "https://releases.astral.sh/github/versions/main/v1/uv.ndjson"
     env = {
         **os.environ,
+        # Node prefers lowercase variables. Override both spellings so the
+        # client reaches the test listener, whose upstream is the CI cache.
+        "http_proxy": f"http://127.0.0.1:{proxy.port}",
+        "https_proxy": f"http://127.0.0.1:{proxy.port}",
         "HTTP_PROXY": f"http://127.0.0.1:{proxy.port}",
         "HTTPS_PROXY": f"http://127.0.0.1:{proxy.port}",
         "NODE_USE_ENV_PROXY": "1",
@@ -73,6 +77,8 @@ if (process.argv[2] === 'prefix') {
             ["node", "--input-type=module", "-e", script, url, str(saved)],
             env={
                 **env,
+                "http_proxy": f"http://127.0.0.1:{proxy.worker}",
+                "https_proxy": f"http://127.0.0.1:{proxy.worker}",
                 "HTTP_PROXY": f"http://127.0.0.1:{proxy.worker}",
                 "HTTPS_PROXY": f"http://127.0.0.1:{proxy.worker}",
             },
@@ -81,11 +87,11 @@ if (process.argv[2] === 'prefix') {
             timeout=15,
             check=True,
         )
-        direct = subprocess.run(
+        # Compare against the same CI cache independently of both local
+        # listeners. A direct live manifest may have changed since warmup.
+        reference = subprocess.run(
             [
                 "curl",
-                "--noproxy",
-                "*",
                 "--fail",
                 "--silent",
                 "--show-error",
@@ -97,8 +103,8 @@ if (process.argv[2] === 'prefix') {
             timeout=20,
             check=True,
         ).stdout
-        assert saved.read_bytes() == direct
-        assert all(json.loads(line)["artifacts"] for line in direct.splitlines())
+        assert saved.read_bytes() == reference
+        assert all(json.loads(line)["artifacts"] for line in reference.splitlines())
     finally:
         proxy.close()
 
