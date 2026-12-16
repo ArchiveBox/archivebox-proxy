@@ -340,6 +340,38 @@ fn requeue_clears_failure_and_preserves_inflight_work() {
 }
 
 #[test]
+fn prune_preserves_responses_published_during_the_scan() {
+    let tmp = tempfile::tempdir().unwrap();
+    let c = cache(tmp.path(), 50 << 30);
+    let body = fs::read(svg()).unwrap();
+    // Each prefix has a distinct digest, so an earlier row cannot keep a
+    // newly published body alive. All responses fit comfortably on disk.
+    std::thread::scope(|scope| {
+        let writer = scope.spawn(|| {
+            for end in 1..=body.len() {
+                let mut staged = c.stage().unwrap();
+                staged.write_all(&body[..end]).unwrap();
+                assert!(
+                    c.put_staged(&end.to_string(), 200, &[], &mut staged, "GET")
+                        .unwrap()
+                );
+            }
+        });
+        while !writer.is_finished() {
+            c.prune().unwrap();
+        }
+        writer.join().unwrap();
+    });
+    let mut replayed = vec![0; body.len()];
+    for end in 1..=body.len() {
+        let mut hit = c.get(&end.to_string(), true, "GET").unwrap().unwrap();
+        assert_eq!(hit.size, end as u64);
+        hit.file.read_exact(&mut replayed[..end]).unwrap();
+        assert_eq!(replayed[..end], body[..end]);
+    }
+}
+
+#[test]
 fn concurrent_publication_and_prune_keep_complete_blobs() {
     let tmp = tempfile::tempdir().unwrap();
     let paths = [svg(), fixtures().join("archivewebpage/archivewebpage.wacz")];

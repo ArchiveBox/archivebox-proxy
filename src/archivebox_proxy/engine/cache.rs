@@ -20,6 +20,7 @@ use tempfile::NamedTempFile;
 
 pub const DAY: f64 = 86400.0;
 const CHUNK: usize = 128 * 1024;
+const DIGEST_PREFIX_LEN: usize = 5;
 const HOP: &[&str] = &[
     "connection",
     "proxy-connection",
@@ -47,7 +48,7 @@ pub struct Cache {
     max_bytes: u64,
     ttl: f64,
     respect_headers: bool,
-    files: Mutex<()>,
+    files: Mutex<Option<Vec<u64>>>,
     used: Mutex<HashMap<String, f64>>,
     bytes: AtomicU64,
     bodies: AtomicU64,
@@ -449,7 +450,7 @@ impl Cache {
             max_bytes,
             ttl,
             respect_headers,
-            files: Mutex::new(()),
+            files: Mutex::new(None),
             used: Mutex::new(HashMap::new()),
             bytes: AtomicU64::new(0),
             bodies: AtomicU64::new(0),
@@ -645,7 +646,7 @@ impl Cache {
         digest: &str,
         staged: &NamedTempFile,
     ) -> Result<()> {
-        let _files = self.files.lock().unwrap_or_else(|e| e.into_inner());
+        let mut files = self.files.lock().unwrap_or_else(|e| e.into_inner());
         let path = self.blobs.join(digest);
         // Publish immutable bytes before the row. Existing open descriptors keep
         // working during eviction; no transaction is held over hashing or copying.
@@ -667,6 +668,12 @@ impl Cache {
                 epoch()
             ],
         )?;
+        // The scan cannot see rows published after its snapshot. Protect even
+        // reused bodies, whose last older reference may be evicted this pass.
+        if let Some(recent) = files.as_mut() {
+            let (word, bit) = publication_bit(digest);
+            recent[word] |= bit;
+        }
         // Publication already knows whether this immutable body was new. Keep
         // cheap display totals here; the existing prune scan reconciles them.
         if published {
@@ -683,6 +690,20 @@ impl Cache {
     }
 
     pub fn prune(&self) -> Result<()> {
+        {
+            let mut files = self.files.lock().unwrap_or_else(|e| e.into_inner());
+            if files.is_some() {
+                return Ok(());
+            }
+            *files = Some(vec![0; (1 << (4 * DIGEST_PREFIX_LEN)) / 64]);
+        }
+        let result = self.prune_snapshot();
+        // Release the set on errors too, so later maintenance can still run.
+        *self.files.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        result
+    }
+
+    fn prune_snapshot(&self) -> Result<()> {
         // Hits keep recording recency while this snapshot is written to disk.
         let used: Vec<_> = self
             .used
@@ -720,7 +741,7 @@ impl Cache {
                  PRIMARY KEY (used_is_null,used DESC,ordinal)
              ) WITHOUT ROWID;
              CREATE TABLE kept (filename TEXT PRIMARY KEY) WITHOUT ROWID;
-             CREATE TABLE evicted (key TEXT);",
+             CREATE TABLE evicted (key TEXT, ordinal INTEGER);",
         )?;
         {
             // Finish the WAL snapshot before validating any body files. The
@@ -757,12 +778,12 @@ impl Cache {
             let tx = scratch.transaction()?;
             {
                 let mut select = tx.prepare(
-                    "SELECT key,filename,size FROM ordered ORDER BY used_is_null,used DESC,ordinal",
+                    "SELECT key,filename,size,ordinal FROM ordered ORDER BY used_is_null,used DESC,ordinal",
                 )?;
                 let mut rows = select.query([])?;
                 let mut contains = tx.prepare("SELECT 1 FROM kept WHERE filename=?")?;
                 let mut keep = tx.prepare("INSERT INTO kept VALUES (?)")?;
-                let mut evict = tx.prepare("INSERT INTO evicted VALUES (?)")?;
+                let mut evict = tx.prepare("INSERT INTO evicted VALUES (?,?)")?;
                 while let Some(row) = rows.next()? {
                     let key: String = row.get(0)?;
                     let name: String = row.get(1)?;
@@ -777,7 +798,7 @@ impl Cache {
                         .is_ok_and(|m| m.is_file() && m.len() == size)
                         || used.saturating_add(extra) > self.max_bytes
                     {
-                        evict.execute([key])?;
+                        evict.execute(params![key, row.get::<_, i64>(3)?])?;
                     } else if !kept {
                         keep.execute([name])?;
                         used += extra;
@@ -788,14 +809,18 @@ impl Cache {
             tx.commit()?;
         }
         {
-            let mut select = scratch.prepare("SELECT key FROM evicted ORDER BY rowid")?;
+            let mut select = scratch.prepare("SELECT key,ordinal FROM evicted ORDER BY rowid")?;
             let mut rows = select.query([])?;
             let mut db = self.db.lock().unwrap_or_else(|e| e.into_inner());
             let tx = db.transaction()?;
             {
-                let mut delete = tx.prepare("DELETE FROM responses WHERE key=?")?;
+                // INSERT OR REPLACE gives a refreshed key a new rowid.
+                let mut delete = tx.prepare("DELETE FROM responses WHERE key=? AND rowid=?")?;
                 while let Some(row) = rows.next()? {
-                    delete.execute([ToSqlOutput::Borrowed(row.get_ref(0)?)])?;
+                    delete.execute(params![
+                        ToSqlOutput::Borrowed(row.get_ref(0)?),
+                        row.get::<_, i64>(1)?
+                    ])?;
                 }
             }
             tx.commit()?;
@@ -804,13 +829,17 @@ impl Cache {
         self.bodies.store(bodies, Ordering::Relaxed);
         {
             let mut contains = scratch.prepare("SELECT 1 FROM kept WHERE filename=?")?;
-            // Approximate snapshots may evict a concurrent publication. Keep
-            // the scratch lookup outside the existing per-unlink lock.
+            // Only orphan candidates need the file lock. Check and unlink
+            // under the same lock used to publish each body.
             for entry in fs::read_dir(&self.blobs)? {
                 let path = entry?.path();
-                if !contains.exists([path.file_name().unwrap().to_string_lossy().as_ref()])? {
-                    let _files = self.files.lock().unwrap_or_else(|e| e.into_inner());
-                    remove_missing_ok(&path)?;
+                let name = path.file_name().unwrap().to_string_lossy();
+                if !contains.exists([name.as_ref()])? {
+                    let (word, bit) = publication_bit(&name);
+                    let files = self.files.lock().unwrap_or_else(|e| e.into_inner());
+                    if files.as_ref().unwrap()[word] & bit == 0 {
+                        remove_missing_ok(&path)?;
+                    }
                 }
             }
         }
@@ -852,6 +881,17 @@ impl Cache {
             params![url,epoch()+delay,epoch()-DAY])?;
         Ok(())
     }
+}
+
+// One bit per 20-bit SHA-256 prefix bounds the scan to 128 KiB of extra
+// memory even under sustained writes. A collision only defers an unlink
+// until a later scan. Lookup and replay still use the entire digest.
+fn publication_bit(name: &str) -> (usize, u64) {
+    let prefix = name
+        .get(..DIGEST_PREFIX_LEN)
+        .and_then(|s| usize::from_str_radix(s, 16).ok())
+        .unwrap_or(0);
+    (prefix / 64, 1 << (prefix % 64))
 }
 
 fn remove_missing_ok(path: &Path) -> Result<()> {
