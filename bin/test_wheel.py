@@ -125,7 +125,7 @@ def main():
                     connection = http.client.HTTPSConnection(
                         "127.0.0.1", port, context=context, timeout=30
                     )
-                    connection.set_tunnel("news.ycombinator.com", 443)
+                    connection.set_tunnel("archivebox.io", 443)
                     try:
                         connection.request("GET", "/")
                         response = connection.getresponse()
@@ -138,7 +138,9 @@ def main():
                         connection.close()
 
                 first = fetch(visitor)
-                assert first[0] == 200 and b"Hacker News" in first[2], first[:2]
+                assert first[0] == 200 and b"<title>ArchiveBox</title>" in first[2], (
+                    first[:2]
+                )
                 # Streaming EOF precedes asynchronous persistence. Observe the
                 # actual store event before asserting a warm-cache request.
                 log = data / "proxy.log"
@@ -146,7 +148,7 @@ def main():
                     process,
                     lambda: any(
                         "STORED visitor " in line
-                        and " 200 GET https://news.ycombinator.com/" in line
+                        and " 200 GET https://archivebox.io/" in line
                         for line in log.read_text().splitlines()
                     ),
                     "response persistence",

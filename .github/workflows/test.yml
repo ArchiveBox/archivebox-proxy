@@ -72,19 +72,21 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          curl --compressed --noproxy '' --fail --silent --show-error --max-time 30 --cacert /tmp/proxy-ca.pem --proxy socks5h://127.0.0.1:18880 -H 'Accept-Encoding: gzip, deflate, br, zstd' -H 'Sec-Fetch-Mode: navigate' -H 'Sec-Fetch-Dest: document' https://news.ycombinator.com/ask -o /tmp/first.html
+          # Use our own HTTPS page so
+          # Hacker News rate limits cannot prevent the first navigation.
+          curl --compressed --noproxy '' --fail --silent --show-error --max-time 30 --cacert /tmp/proxy-ca.pem --proxy socks5h://127.0.0.1:18880 -H 'Accept-Encoding: gzip, deflate, br, zstd' -H 'Sec-Fetch-Mode: navigate' -H 'Sec-Fetch-Dest: document' https://archivebox.io/ -o /tmp/first.html
           # Observe the asynchronous store before the one warm-cache request.
           for _ in {1..100}; do
-            if docker compose exec -T proxy sh -c "grep -q 'STORED visitor .* 200 GET https://news.ycombinator.com/ask' /cache/proxy/proxy.log"; then
+            if docker compose exec -T proxy sh -c "grep -q 'STORED visitor .* 200 GET https://archivebox[.]io/$' /cache/proxy/proxy.log"; then
               break
             fi
             sleep 0.1
           done
-          docker compose exec -T proxy sh -c "grep -q 'STORED visitor .* 200 GET https://news.ycombinator.com/ask' /cache/proxy/proxy.log"
-          curl --compressed --noproxy '' --fail --silent --show-error --max-time 30 --cacert /tmp/proxy-ca.pem --proxy http://127.0.0.1:18882 -H 'Accept-Encoding: gzip, deflate, br, zstd' https://news.ycombinator.com/ask -D /tmp/second.headers -o /tmp/second.html
+          docker compose exec -T proxy sh -c "grep -q 'STORED visitor .* 200 GET https://archivebox[.]io/$' /cache/proxy/proxy.log"
+          curl --compressed --noproxy '' --fail --silent --show-error --max-time 30 --cacert /tmp/proxy-ca.pem --proxy http://127.0.0.1:18882 -H 'Accept-Encoding: gzip, deflate, br, zstd' https://archivebox.io/ -D /tmp/second.headers -o /tmp/second.html
           cmp /tmp/first.html /tmp/second.html
           grep -qi '^x-archivebox-proxy-cache: HIT' /tmp/second.headers
-          grep -q 'Hacker News' /tmp/second.html
+          grep -Fq '<title>ArchiveBox</title>' /tmp/second.html
           for _ in {1..180}; do
             if docker compose cp proxy:/cache/proxy/hooks.jsonl /tmp/hooks.jsonl 2>/dev/null; then
               if jq -e 'select(.event == "finish" and .returncode == 0)' /tmp/hooks.jsonl >/dev/null; then
@@ -105,7 +107,7 @@ jobs:
           assert screenshots[0].read_bytes().startswith(b'\x89PNG\r\n\x1a\n')
           assert screenshots[0].stat().st_size > 10000
           snapshot = screenshots[0].parent.parent
-          assert 'Hacker News' in (snapshot / 'title/title.txt').read_text()
+          assert 'ArchiveBox' in (snapshot / 'title/title.txt').read_text()
           response = json.loads((snapshot / 'headers/headers.json').read_text())
           assert response['status'] == 200
           assert response['response_headers']['x-archivebox-proxy-cache'] == 'HIT'
