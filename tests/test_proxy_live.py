@@ -11,13 +11,16 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def port():
+def port(*, exclude=None):
     # Reverse mode binds TCP and QUIC on the same port. A free TCP port can
     # already belong to an unrelated UDP service, preventing the proxy starting.
     while True:
         with socket.socket() as tcp, socket.socket(type=socket.SOCK_DGRAM) as udp:
             tcp.bind(("127.0.0.1", 0))
             number = tcp.getsockname()[1]
+            # The OS may reissue the first port before the CLI binds it.
+            if number == exclude:
+                continue
             try:
                 udp.bind(("127.0.0.1", number))
             except OSError as error:
@@ -29,7 +32,8 @@ def port():
 
 class Proxy:
     def __init__(self, data, *extra, env=None, listen_port=None):
-        self.data, self.port, self.worker = data, listen_port or port(), port()
+        self.data, self.port = data, listen_port or port()
+        self.worker = port(exclude=self.port)
         log_path = data.parent / (data.name + ".log")
         self.log_path = log_path
         self.log = log_path.open("ab")

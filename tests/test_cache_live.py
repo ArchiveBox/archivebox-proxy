@@ -5,6 +5,7 @@ import sqlite3
 import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
 
@@ -260,8 +261,15 @@ def test_cache_exclusion_and_configurable_retention(tmp_path):
 
 
 def test_failed_origin_releases_concurrent_cache_waiters(tmp_path):
-    proxy = Proxy(tmp_path / "failure", "--no-record", "--no-replay")
-    try:
+    # Use a separate reverse proxy with its own untrusted certificate. All
+    # clients must get a TLS failure from the origin before curl's deadline,
+    # even when the public expired.badssl.com endpoint is unreachable.
+    with (
+        closing(
+            Proxy(tmp_path / "origin", "--reverse", "--target", "https://archivebox.io")
+        ) as origin,
+        closing(Proxy(tmp_path / "failure", "--no-record", "--no-replay")) as proxy,
+    ):
 
         def fetch(_):
             return subprocess.run(
@@ -281,7 +289,7 @@ def test_failed_origin_releases_concurrent_cache_waiters(tmp_path):
                     "/dev/null",
                     "--write-out",
                     "%{http_code}",
-                    "https://expired.badssl.com/",
+                    f"https://127.0.0.1:{origin.port}/",
                 ],
                 capture_output=True,
                 text=True,
@@ -293,10 +301,9 @@ def test_failed_origin_releases_concurrent_cache_waiters(tmp_path):
         assert all(
             result.returncode == 0 and result.stdout == "502" for result in results
         ), results
+        assert "invalid peer certificate" in proxy.log_path.read_text()
         with sqlite3.connect(proxy.data / "cache.sqlite3") as db:
             assert db.execute("SELECT count(*) FROM responses").fetchone()[0] == 0
-    finally:
-        proxy.close()
 
 
 @pytest.mark.parametrize(
