@@ -704,7 +704,7 @@ impl Cache {
     }
 
     fn prune_snapshot(&self) -> Result<()> {
-        // Hits keep recording recency while this snapshot is written to disk.
+        // Hits keep recording recency while this snapshot is pruned.
         let used: Vec<_> = self
             .used
             .lock()
@@ -722,6 +722,146 @@ impl Cache {
             }
             tx.commit()?;
         }
+        if !self.prune_by_body()? {
+            self.prune_on_disk()?;
+        }
+        for entry in fs::read_dir(&self.root)? {
+            let path = entry?.path();
+            if !path
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with(".tmp-"))
+            {
+                continue;
+            }
+            let _files = self.files.lock().unwrap_or_else(|e| e.into_inner());
+            let file = match File::open(&path) {
+                Ok(f) => f,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+            };
+            match file.try_lock() {
+                Ok(()) => remove_missing_ok(&path)?,
+                Err(TryLockError::WouldBlock) => (),
+                Err(TryLockError::Error(e)) => return Err(e.into()),
+            }
+        }
+        Ok(())
+    }
+
+    // All references to a valid body cost the same bytes once. The newest
+    // reference decides whether it fits. If it doesn't, the remaining budget
+    // can only shrink, so an older alias cannot change that decision.
+    fn prune_by_body(&self) -> Result<bool> {
+        struct Body {
+            size: u64,
+            newest: (Option<f64>, std::cmp::Reverse<i64>),
+            rows: Vec<i64>,
+        }
+
+        // Cap both independently: an empty file can have millions of keys.
+        // Larger snapshots use the existing on-disk sort before any mutation.
+        const MAX_BODIES: usize = 262_144;
+        const MAX_ROWS: usize = 2_097_152;
+        let mut bodies = HashMap::<[u8; 32], Body>::new();
+        let mut evicted = Vec::new();
+        let mut db = Connection::open_with_flags(
+            self.root.join("cache.sqlite3"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        let snapshot = db.transaction()?;
+        {
+            let mut select = snapshot.prepare("SELECT rowid,filename,size,used FROM responses")?;
+            let mut rows = select.query([])?;
+            let mut count = 0;
+            while let Some(row) = rows.next()? {
+                count += 1;
+                if count > MAX_ROWS {
+                    return Ok(false);
+                }
+                let id = row.get::<_, i64>(0)?;
+                let name = row.get_ref(1)?.as_str()?;
+                let mut digest = [0; 32];
+                if hex::decode_to_slice(name, &mut digest).is_err()
+                    || name.bytes().any(|b| b.is_ascii_uppercase())
+                {
+                    evicted.push(id);
+                    continue;
+                }
+                let size =
+                    u64::try_from(row.get::<_, i64>(2)?).context("Invalid cached body size")?;
+                // Compare actual sizes even for repeated names. One corrupt
+                // alias must not invalidate the others or consume their budget.
+                let rank = (row.get::<_, Option<f64>>(3)?, std::cmp::Reverse(id));
+                if bodies.len() == MAX_BODIES && !bodies.contains_key(&digest) {
+                    return Ok(false);
+                }
+                let body = bodies.entry(digest).or_insert_with(|| Body {
+                    size: self
+                        .blobs
+                        .join(name)
+                        .metadata()
+                        .ok()
+                        .filter(|m| m.is_file())
+                        .map_or(u64::MAX, |m| m.len()),
+                    newest: (None, std::cmp::Reverse(i64::MAX)),
+                    rows: Vec::new(),
+                });
+                if body.size != size {
+                    evicted.push(id);
+                    continue;
+                }
+                if rank > body.newest {
+                    body.newest = rank;
+                }
+                body.rows.push(id);
+            }
+        }
+
+        let mut ordered: Vec<_> = bodies.values_mut().filter(|b| !b.rows.is_empty()).collect();
+        ordered.sort_unstable_by(|a, b| b.newest.partial_cmp(&a.newest).unwrap());
+        let mut used = 0;
+        for body in ordered {
+            if body.size > self.max_bytes - used {
+                evicted.append(&mut body.rows);
+            } else {
+                used += body.size;
+            }
+        }
+        bodies.retain(|_, body| !body.rows.is_empty());
+
+        // Fetch keys only for losers from the same WAL snapshot. Concurrent
+        // replacements get a different rowid. Keep disk reads out of the
+        // publication lock and limit how many deletes block a cache writer.
+        {
+            let mut lookup = snapshot.prepare("SELECT key FROM responses WHERE rowid=?")?;
+            evicted.sort_unstable();
+            for chunk in evicted.chunks(256) {
+                let keys = chunk
+                    .iter()
+                    .map(|&id| lookup.query_row([id], |r| r.get::<_, String>(0)))
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                let mut writer = self.db.lock().unwrap_or_else(|e| e.into_inner());
+                let tx = writer.transaction()?;
+                {
+                    let mut delete = tx.prepare("DELETE FROM responses WHERE rowid=? AND key=?")?;
+                    for (id, key) in chunk.iter().zip(keys) {
+                        delete.execute(params![id, key])?;
+                    }
+                }
+                tx.commit()?;
+            }
+        }
+        snapshot.commit()?;
+        self.bytes.store(used, Ordering::Relaxed);
+        self.bodies.store(bodies.len() as u64, Ordering::Relaxed);
+        self.remove_orphans(|name| {
+            let mut digest = [0; 32];
+            Ok(hex::decode_to_slice(name, &mut digest).is_ok() && bodies.contains_key(&digest))
+        })?;
+        Ok(true)
+    }
+
+    fn prune_on_disk(&self) -> Result<()> {
         // The cache and its working set must share the configured storage, not
         // SQLite's system temp directory, which may be a RAM-backed filesystem.
         // The staged-file lifecycle also lets an interrupted prune be reclaimed.
@@ -827,42 +967,22 @@ impl Cache {
         }
         self.bytes.store(used, Ordering::Relaxed);
         self.bodies.store(bodies, Ordering::Relaxed);
-        {
-            let mut contains = scratch.prepare("SELECT 1 FROM kept WHERE filename=?")?;
-            // Only orphan candidates need the file lock. Check and unlink
-            // under the same lock used to publish each body.
-            for entry in fs::read_dir(&self.blobs)? {
-                let path = entry?.path();
-                let name = path.file_name().unwrap().to_string_lossy();
-                if !contains.exists([name.as_ref()])? {
-                    let (word, bit) = publication_bit(&name);
-                    let files = self.files.lock().unwrap_or_else(|e| e.into_inner());
-                    if files.as_ref().unwrap()[word] & bit == 0 {
-                        remove_missing_ok(&path)?;
-                    }
-                }
-            }
-        }
-        drop(scratch);
-        drop(staged);
-        for entry in fs::read_dir(&self.root)? {
+        let mut contains = scratch.prepare("SELECT 1 FROM kept WHERE filename=?")?;
+        self.remove_orphans(|name| Ok(contains.exists([name])?))
+    }
+
+    fn remove_orphans(&self, mut kept: impl FnMut(&str) -> Result<bool>) -> Result<()> {
+        // Only orphan candidates need the file lock. Check and unlink
+        // under the same lock used to publish each body.
+        for entry in fs::read_dir(&self.blobs)? {
             let path = entry?.path();
-            if !path
-                .file_name()
-                .is_some_and(|n| n.to_string_lossy().starts_with(".tmp-"))
-            {
-                continue;
-            }
-            let _files = self.files.lock().unwrap_or_else(|e| e.into_inner());
-            let file = match File::open(&path) {
-                Ok(f) => f,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(e.into()),
-            };
-            match file.try_lock() {
-                Ok(()) => remove_missing_ok(&path)?,
-                Err(TryLockError::WouldBlock) => (),
-                Err(TryLockError::Error(e)) => return Err(e.into()),
+            let name = path.file_name().unwrap().to_string_lossy();
+            if !kept(&name)? {
+                let (word, bit) = publication_bit(&name);
+                let files = self.files.lock().unwrap_or_else(|e| e.into_inner());
+                if files.as_ref().unwrap()[word] & bit == 0 {
+                    remove_missing_ok(&path)?;
+                }
             }
         }
         Ok(())

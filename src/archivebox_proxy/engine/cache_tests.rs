@@ -648,3 +648,34 @@ fn signed_deadline_matches_python_datetime_microsecond_rounding() {
         assert_eq!(expiry(&fields, -1e12, 1e15, true, 302), expected, "{date}");
     }
 }
+
+#[test]
+fn prune_ranks_shared_bodies_once_without_rebuilding_a_scratch_database() {
+    let tmp = tempfile::tempdir().unwrap();
+    let source = svg();
+    let c = cache(tmp.path(), source.metadata().unwrap().len());
+    assert!(put(&c, "old-alias", &source));
+    let mut staged = c.stage().unwrap();
+    let bytes = fs::read(&source).unwrap();
+    staged.write_all(&bytes[1..]).unwrap();
+    assert!(
+        c.put_staged("middle", 200, &[], &mut staged, "GET")
+            .unwrap()
+    );
+    assert!(put(&c, "recent-alias", &source));
+
+    // A scratch file changes the directory timestamp even if deleted before
+    // prune returns. Removing an evicted body changes only the bodies directory.
+    let root = File::open(tmp.path()).unwrap();
+    root.set_modified(UNIX_EPOCH + Duration::from_secs(1000000000))
+        .unwrap();
+    let before = root.metadata().unwrap().modified().unwrap();
+    c.prune().unwrap();
+    assert_eq!(root.metadata().unwrap().modified().unwrap(), before);
+    assert_eq!(c.totals(), (bytes.len() as u64, 1));
+    assert_eq!(db_count(&c), 2);
+    assert!(c.get("middle", true, "GET").unwrap().is_none());
+    for key in ["old-alias", "recent-alias"] {
+        same_file(c.get(key, true, "GET").unwrap().unwrap().file, &source);
+    }
+}
