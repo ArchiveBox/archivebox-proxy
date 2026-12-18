@@ -1,0 +1,21 @@
+src/archivebox_proxy/engine/cache.rs
+  s_3edee46b0f31d6::t_8e84257efe3e80 24,44-51,61,464,523-526,670-682,694-703,734-736,754-756,758-764,770,815-819,821-869,878-901,903-906,944-952
+src/archivebox_proxy/engine/cache_tests.rs
+  s_3edee46b0f31d6::t_445776df3981dd 682-731
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "13cbe7573405f602cef96551a02d99994917a027",
+  "prompts": {},
+  "sessions": {
+    "s_3edee46b0f31d6": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a28380-f9c0-78b0-892c-7fe6b1158a07",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Nick Sweeting <git@sweeting.me>"
+    }
+  }
+}
