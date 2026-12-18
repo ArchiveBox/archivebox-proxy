@@ -21,6 +21,7 @@ use tempfile::NamedTempFile;
 pub const DAY: f64 = 86400.0;
 const CHUNK: usize = 128 * 1024;
 const DIGEST_PREFIX_LEN: usize = 5;
+const MAX_ROWS: usize = 2_097_152;
 const HOP: &[&str] = &[
     "connection",
     "proxy-connection",
@@ -40,6 +41,14 @@ pub struct Replay {
     pub file: File,
 }
 
+// Keep only the columns used for eviction. A full scan also reads pages
+// containing gigabytes of HTTP headers, even if SQLite never returns them.
+struct PruneRows {
+    version: i64,
+    rows: Vec<(i64, [u8; 32], u64, Option<f64>)>,
+    changed: HashSet<i64>,
+}
+
 pub struct Cache {
     pub root: PathBuf,
     pub db: Mutex<Connection>,
@@ -49,6 +58,7 @@ pub struct Cache {
     ttl: f64,
     respect_headers: bool,
     files: Mutex<Option<Vec<u64>>>,
+    prune_rows: Mutex<Option<PruneRows>>,
     used: Mutex<HashMap<String, f64>>,
     bytes: AtomicU64,
     bodies: AtomicU64,
@@ -451,6 +461,7 @@ impl Cache {
             ttl,
             respect_headers,
             files: Mutex::new(None),
+            prune_rows: Mutex::new(None),
             used: Mutex::new(HashMap::new()),
             bytes: AtomicU64::new(0),
             bodies: AtomicU64::new(0),
@@ -509,10 +520,10 @@ impl Cache {
             .is_some_and(|m| m.is_file() && m.len() == size)
             && complete_response(status, &fields, size, method);
         if !valid {
-            self.db
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .execute("DELETE FROM responses WHERE key=?", [key])?;
+            let db = self.db.lock().unwrap_or_else(|e| e.into_inner());
+            db.execute("DELETE FROM responses WHERE key=?", [key])?;
+            // A broken body is exceptional. Rebuild from SQLite on the next pass.
+            *self.prune_rows.lock().unwrap_or_else(|e| e.into_inner()) = None;
             return Ok(None);
         }
         let mut used = self.used.lock().unwrap_or_else(|e| e.into_inner());
@@ -656,7 +667,19 @@ impl Cache {
         if published {
             fs::rename(staged.path(), &path)?;
         }
-        self.db.lock().unwrap_or_else(|e| e.into_inner()).execute(
+        let db = self.db.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pruning = self.prune_rows.lock().unwrap_or_else(|e| e.into_inner());
+        // REPLACE deletes the old row and assigns another id. Invalidate both
+        // while holding the writer lock, including writes during a prune.
+        if let Some(state) = pruning.as_mut()
+            && let Some(id) = db
+                .prepare_cached("SELECT rowid FROM responses WHERE key=?")?
+                .query_row([key], |row| row.get::<_, i64>(0))
+                .optional()?
+        {
+            state.changed.insert(id);
+        }
+        db.execute(
             "INSERT OR REPLACE INTO responses VALUES (?,?,?,?,?,?,?)",
             params![
                 key,
@@ -668,6 +691,16 @@ impl Cache {
                 epoch()
             ],
         )?;
+        if let Some(state) = pruning.as_mut() {
+            state.changed.insert(db.last_insert_rowid());
+            // A long gap between passes must not turn the change set into
+            // an unbounded history. A fresh snapshot needs none of it.
+            if state.changed.len() > MAX_ROWS {
+                *pruning = None;
+            }
+        }
+        drop(pruning);
+        drop(db);
         // The scan cannot see rows published after its snapshot. Protect even
         // reused bodies, whose last older reference may be evicted this pass.
         if let Some(recent) = files.as_mut() {
@@ -698,6 +731,9 @@ impl Cache {
             *files = Some(vec![0; (1 << (4 * DIGEST_PREFIX_LEN)) / 64]);
         }
         let result = self.prune_snapshot();
+        if result.is_err() {
+            *self.prune_rows.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
         // Release the set on errors too, so later maintenance can still run.
         *self.files.lock().unwrap_or_else(|e| e.into_inner()) = None;
         result
@@ -715,14 +751,23 @@ impl Cache {
             let mut db = self.db.lock().unwrap_or_else(|e| e.into_inner());
             let tx = db.transaction()?;
             {
-                let mut update = tx.prepare("UPDATE responses SET used=? WHERE key=?")?;
+                let mut update =
+                    tx.prepare("UPDATE responses SET used=? WHERE key=? RETURNING rowid")?;
+                let mut pruning = self.prune_rows.lock().unwrap_or_else(|e| e.into_inner());
                 for (key, time) in used {
-                    update.execute(params![time, key])?;
+                    if let Some(id) = update
+                        .query_row(params![time, key], |r| r.get::<_, i64>(0))
+                        .optional()?
+                        && let Some(state) = pruning.as_mut()
+                    {
+                        state.changed.insert(id);
+                    }
                 }
             }
             tx.commit()?;
         }
         if !self.prune_by_body()? {
+            *self.prune_rows.lock().unwrap_or_else(|e| e.into_inner()) = None;
             self.prune_on_disk()?;
         }
         for entry in fs::read_dir(&self.root)? {
@@ -761,15 +806,67 @@ impl Cache {
         // Cap both independently: an empty file can have millions of keys.
         // Larger snapshots use the existing on-disk sort before any mutation.
         const MAX_BODIES: usize = 262_144;
-        const MAX_ROWS: usize = 2_097_152;
         let mut bodies = HashMap::<[u8; 32], Body>::new();
         let mut evicted = Vec::new();
         let mut db = Connection::open_with_flags(
             self.root.join("cache.sqlite3"),
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
         )?;
+        // Establish the WAL snapshot before handing the writer back. In-process
+        // changes after this point belong to the next pass. data_version on the
+        // same writer detects commits from other connections, including VACUUM.
+        let writer = self.db.lock().unwrap_or_else(|e| e.into_inner());
+        let version = writer.query_row("PRAGMA data_version", [], |r| r.get::<_, i64>(0))?;
         let snapshot = db.transaction()?;
-        {
+        snapshot
+            .query_row("SELECT rowid FROM responses LIMIT 1", [], |_| Ok(()))
+            .optional()?;
+        let previous = self
+            .prune_rows
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .replace(PruneRows {
+                version,
+                rows: Vec::new(),
+                changed: HashSet::new(),
+            });
+        let current = writer.query_row("PRAGMA data_version", [], |r| r.get::<_, i64>(0))?;
+        drop(writer);
+        let incremental = previous.filter(|p| p.version == version && version == current);
+        let mut entries = Vec::new();
+        let mut read = |row: &rusqlite::Row<'_>| -> Result<()> {
+            let id = row.get::<_, i64>(0)?;
+            let name = row.get_ref(1)?.as_str()?;
+            let mut digest = [0; 32];
+            if hex::decode_to_slice(name, &mut digest).is_err()
+                || name.bytes().any(|b| b.is_ascii_uppercase())
+            {
+                evicted.push(id);
+            } else {
+                let size =
+                    u64::try_from(row.get::<_, i64>(2)?).context("Invalid cached body size")?;
+                entries.push((id, digest, size, row.get::<_, Option<f64>>(3)?));
+            }
+            Ok(())
+        };
+        if let Some(mut prior) = incremental {
+            prior.rows.retain(|(id, ..)| !prior.changed.contains(id));
+            let mut select =
+                snapshot.prepare("SELECT rowid,filename,size,used FROM responses WHERE rowid=?")?;
+            // Visit dirty pages in B-tree order rather than hash order.
+            let mut changed: Vec<_> = prior.changed.into_iter().collect();
+            changed.sort_unstable();
+            for id in changed {
+                if let Some(row) = select.query([id])?.next()? {
+                    read(row)?;
+                }
+            }
+            if prior.rows.len() + entries.len() > MAX_ROWS {
+                return Ok(false);
+            }
+            prior.rows.append(&mut entries);
+            entries = prior.rows;
+        } else {
             let mut select = snapshot.prepare("SELECT rowid,filename,size,used FROM responses")?;
             let mut rows = select.query([])?;
             let mut count = 0;
@@ -778,43 +875,35 @@ impl Cache {
                 if count > MAX_ROWS {
                     return Ok(false);
                 }
-                let id = row.get::<_, i64>(0)?;
-                let name = row.get_ref(1)?.as_str()?;
-                let mut digest = [0; 32];
-                if hex::decode_to_slice(name, &mut digest).is_err()
-                    || name.bytes().any(|b| b.is_ascii_uppercase())
-                {
-                    evicted.push(id);
-                    continue;
-                }
-                let size =
-                    u64::try_from(row.get::<_, i64>(2)?).context("Invalid cached body size")?;
-                // Compare actual sizes even for repeated names. One corrupt
-                // alias must not invalidate the others or consume their budget.
-                let rank = (row.get::<_, Option<f64>>(3)?, std::cmp::Reverse(id));
-                if bodies.len() == MAX_BODIES && !bodies.contains_key(&digest) {
-                    return Ok(false);
-                }
-                let body = bodies.entry(digest).or_insert_with(|| Body {
-                    size: self
-                        .blobs
-                        .join(name)
-                        .metadata()
-                        .ok()
-                        .filter(|m| m.is_file())
-                        .map_or(u64::MAX, |m| m.len()),
-                    newest: (None, std::cmp::Reverse(i64::MAX)),
-                    rows: Vec::new(),
-                });
-                if body.size != size {
-                    evicted.push(id);
-                    continue;
-                }
-                if rank > body.newest {
-                    body.newest = rank;
-                }
-                body.rows.push(id);
+                read(row)?;
             }
+        }
+        for &(id, digest, size, used) in &entries {
+            let rank = (used, std::cmp::Reverse(id));
+            if bodies.len() == MAX_BODIES && !bodies.contains_key(&digest) {
+                return Ok(false);
+            }
+            let body = bodies.entry(digest).or_insert_with(|| Body {
+                size: self
+                    .blobs
+                    .join(hex::encode(digest))
+                    .metadata()
+                    .ok()
+                    .filter(|m| m.is_file())
+                    .map_or(u64::MAX, |m| m.len()),
+                newest: (None, std::cmp::Reverse(i64::MAX)),
+                rows: Vec::new(),
+            });
+            // Revalidate even unchanged rows: files can disappear or be
+            // truncated without changing SQLite or any of the aliases.
+            if body.size != size {
+                evicted.push(id);
+                continue;
+            }
+            if rank > body.newest {
+                body.newest = rank;
+            }
+            body.rows.push(id);
         }
 
         let mut ordered: Vec<_> = bodies.values_mut().filter(|b| !b.rows.is_empty()).collect();
@@ -852,6 +941,15 @@ impl Cache {
             }
         }
         snapshot.commit()?;
+        entries.retain(|(id, ..)| evicted.binary_search(id).is_err());
+        if let Some(state) = self
+            .prune_rows
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+        {
+            state.rows = entries;
+        }
         self.bytes.store(used, Ordering::Relaxed);
         self.bodies.store(bodies.len() as u64, Ordering::Relaxed);
         self.remove_orphans(|name| {

@@ -679,3 +679,53 @@ fn prune_ranks_shared_bodies_once_without_rebuilding_a_scratch_database() {
         same_file(c.get(key, true, "GET").unwrap().unwrap().file, &source);
     }
 }
+
+#[test]
+fn repeated_prunes_follow_replacements_hits_and_external_changes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let fixture = fs::read(svg()).unwrap();
+    let c = cache(tmp.path(), 20);
+    let save = |cache: &Cache, key: &str, start: usize| {
+        let mut staged = cache.stage().unwrap();
+        staged.write_all(&fixture[start..start + 10]).unwrap();
+        assert!(cache.put_staged(key, 200, &[], &mut staged, "GET").unwrap());
+    };
+    save(&c, "first", 0);
+    save(&c, "second", 10);
+    c.prune().unwrap();
+    assert_eq!(c.totals(), (20, 2));
+
+    // Both a hit and a new row must affect the next eviction.
+    assert!(c.get("first", true, "GET").unwrap().is_some());
+    save(&c, "third", 20);
+    c.prune().unwrap();
+    assert!(c.get("second", true, "GET").unwrap().is_none());
+    assert!(c.get("first", true, "GET").unwrap().is_some());
+    assert!(c.get("third", true, "GET").unwrap().is_some());
+
+    // Replacing the last reference must free its old body even when
+    // the replacement is a new alias of an existing response.
+    save(&c, "first", 20);
+    c.prune().unwrap();
+    assert_eq!(c.totals(), (10, 1));
+    assert_eq!(fs::read_dir(&c.blobs).unwrap().count(), 1);
+    assert_eq!(db_count(&c), 2);
+
+    let peer = cache(tmp.path(), 20);
+    save(&peer, "third", 30);
+    c.prune().unwrap();
+    assert_eq!(c.totals(), (20, 2));
+    let mut replay = c.get("third", true, "GET").unwrap().unwrap();
+    let mut bytes = Vec::new();
+    replay.file.read_to_end(&mut bytes).unwrap();
+    assert_eq!(bytes, &fixture[30..40]);
+
+    // The metadata is unchanged, but an independently removed file
+    // must still be detected and its row discarded.
+    let digest = hex::encode(Sha256::digest(&fixture[20..30]));
+    fs::remove_file(c.blobs.join(digest)).unwrap();
+    c.prune().unwrap();
+    assert_eq!(c.totals(), (10, 1));
+    assert_eq!(db_count(&c), 1);
+    assert!(c.get("first", true, "GET").unwrap().is_none());
+}
