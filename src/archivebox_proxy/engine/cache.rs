@@ -691,16 +691,38 @@ impl Cache {
         let Some(expires) = self.accept(status, fields, size, method, respect_headers) else {
             return Ok(false);
         };
-        let mut staged = self.stage()?;
+        // Proxelar already spooled this response. Different request keys often
+        // deliver identical bytes. Check the immutable body under the same lock
+        // as eviction before writing a second copy just to unlink it.
         payload.rewind()?;
-        let (digest, copied) = copy_hash(payload, Some(staged.as_file_mut()))?;
+        let (digest, copied) = copy_hash(payload, None)?;
         payload.rewind()?;
         if copied != size {
             bail!("Capture size changed while publishing");
         }
+        if self.publish(key, status, fields, size, method, expires, &digest, None)? {
+            return Ok(true);
+        }
+
+        // Only a missing or damaged body needs staging. The caller owns this
+        // file, so verify the bytes actually copied before publishing the key.
+        let mut staged = self.stage()?;
+        let (actual, copied) = copy_hash(payload, Some(staged.as_file_mut()))?;
+        payload.rewind()?;
+        if copied != size || actual != digest {
+            bail!("Capture changed while publishing");
+        }
         staged.flush()?;
-        self.publish(key, status, fields, size, method, expires, &digest, &staged)?;
-        Ok(true)
+        self.publish(
+            key,
+            status,
+            fields,
+            size,
+            method,
+            expires,
+            &digest,
+            Some(&staged),
+        )
     }
 
     pub fn put_staged(
@@ -739,8 +761,16 @@ impl Cache {
         if copied != size {
             bail!("Capture size changed while publishing");
         }
-        self.publish(key, status, fields, size, method, expires, &digest, payload)?;
-        Ok(true)
+        self.publish(
+            key,
+            status,
+            fields,
+            size,
+            method,
+            expires,
+            &digest,
+            Some(payload),
+        )
     }
 
     fn accept(
@@ -769,8 +799,8 @@ impl Cache {
         method: &str,
         expires: f64,
         digest: &str,
-        staged: &NamedTempFile,
-    ) -> Result<()> {
+        staged: Option<&NamedTempFile>,
+    ) -> Result<bool> {
         let mut files = self.files.lock().unwrap_or_else(|e| e.into_inner());
         let path = self.blobs.join(digest);
         // Publish immutable bytes before the row. Existing open descriptors keep
@@ -779,6 +809,9 @@ impl Cache {
             .metadata()
             .is_ok_and(|m| m.is_file() && m.len() == size);
         if published {
+            let Some(staged) = staged else {
+                return Ok(false);
+            };
             fs::rename(staged.path(), &path)?;
         }
         let db = self.db.lock().unwrap_or_else(|e| e.into_inner());
@@ -827,13 +860,11 @@ impl Cache {
             self.bytes.fetch_add(size, Ordering::Relaxed);
             self.bodies.fetch_add(1, Ordering::Relaxed);
         }
-        // An adopted inode has moved; duplicate-body staging can be removed now.
-        match fs::remove_file(staged.path()) {
-            Ok(()) => (),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-            Err(e) => return Err(e.into()),
+        // Only a duplicate supplied in a named staging file needs cleanup.
+        if !published && let Some(staged) = staged {
+            remove_missing_ok(staged.path())?;
         }
-        Ok(())
+        Ok(true)
     }
 
     pub fn prune(&self) -> Result<()> {

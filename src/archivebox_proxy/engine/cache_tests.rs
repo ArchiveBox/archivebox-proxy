@@ -433,6 +433,10 @@ fn identical_body_keeps_existing_inode_and_distinct_response_headers() {
     assert!(put(&c, "first", &svg()));
     let first = c.get("first", false, "GET").unwrap().unwrap();
     let before = first.file.metadata().unwrap();
+    // Proxelar already spooled the response. Even a temporary second copy
+    // would change the cache directory, including one unlinked immediately.
+    let directory = File::open(tmp.path()).unwrap();
+    directory.set_modified(UNIX_EPOCH).unwrap();
     assert!(
         c.put(
             "second",
@@ -442,6 +446,10 @@ fn identical_body_keeps_existing_inode_and_distinct_response_headers() {
             "GET"
         )
         .unwrap()
+    );
+    assert_eq!(
+        directory.metadata().unwrap().modified().unwrap(),
+        UNIX_EPOCH
     );
     let second = c.get("second", false, "GET").unwrap().unwrap();
     let after = second.file.metadata().unwrap();
