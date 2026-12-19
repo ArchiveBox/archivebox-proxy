@@ -211,6 +211,12 @@ def test_cache_filter_selects_which_statuses_to_store_and_reuse(tmp_path):
             proxy.wait_stored(url)
             assert fetch(url, worker=True) == f"{status}:HIT"
         assert fetch(fresh_url, worker=True) == "504:ERROR"
+        # A filtered response still went upstream. Its status must be visible
+        # even though there is no corresponding row in the cache.
+        assert any(
+            " INFO UNCACHED visitor " in line and line.endswith(f" 403 GET {fresh_url}")
+            for line in proxy.log_path.read_text().splitlines()
+        )
         with sqlite3.connect(data / "cache.sqlite3") as db:
             # Old disallowed rows remain on disk; newly excluded responses never enter it.
             assert db.execute(

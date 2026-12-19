@@ -574,6 +574,8 @@ impl Runtime {
                             };
                         }
                         tracing::warn!(
+                            status = response.status().as_u16(),
+                            cancelled,
                             "Capture incomplete or exceeded body limit: {source} {id} {method} {}",
                             log_target(request.uri(), &request.uri().to_string())
                         );
@@ -584,12 +586,23 @@ impl Runtime {
                     {
                         let mut fields = cache::headers(response.headers());
                         let status = response.status().as_u16();
+                        // Filtered responses (including rate limits) have no cache
+                        // row. Keep their HTTP status visible alongside the MISS.
+                        let log_response = |stored: bool| {
+                            tracing::info!(
+                                "{} {source} {id} {status} {} {}",
+                                if stored { "STORED" } else { "UNCACHED" },
+                                request.method(),
+                                log_target(request.uri(), &request.uri().to_string())
+                            );
+                        };
                         if !self.cache_matches(
                             &request,
                             status,
                             &fields,
                             response.body_metadata().total_seen as u64,
                         )? {
+                            log_response(false);
                             return Ok(false);
                         }
                         // A public response can include a per-client cookie. Strip
@@ -627,12 +640,7 @@ impl Runtime {
                             )
                         })
                         .await??;
-                        tracing::info!(
-                            "{} {source} {id} {status} {} {}",
-                            if stored { "STORED" } else { "UNCACHED" },
-                            request.method(),
-                            log_target(request.uri(), &request.uri().to_string())
-                        );
+                        log_response(stored);
                         return Ok(stored);
                     }
                     Ok(false)
