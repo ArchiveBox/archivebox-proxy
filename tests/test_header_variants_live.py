@@ -506,3 +506,53 @@ def test_respect_headers_bounds_retention_and_old_cache_entries(tmp_path):
         assert 590 < expiry - time.time() <= 600
     finally:
         proxy.close()
+
+
+def test_cache_key_headers_apply_only_to_matching_requests(tmp_path):
+    rules = tmp_path / "rules.json"
+    rules.write_text(
+        json.dumps(
+            {
+                "cache_key_headers_filter": "method:GET & path:/-/ & !request-header:authorization"
+            }
+        )
+    )
+    proxy = Proxy(
+        tmp_path / "downloads",
+        "--no-record",
+        "--no-replay",
+        "--worker-policy",
+        "offline",
+        "--cache-key-headers",
+        "range,accept-encoding",
+        "--rules",
+        str(rules),
+    )
+    url = "https://registry.npmjs.org/is-number/-/is-number-7.0.0.tgz"
+    try:
+        # A public download must share one in-flight request across browsers.
+        def download(index):
+            return proxy.fetch(
+                url,
+                headers={"User-Agent": f"curl/8.{index}", "Cookie": f"theme={index}"},
+            )
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            results = list(pool.map(download, range(8)))
+        assert sum(b"x-archivebox-proxy-cache: HIT" in h for h, _ in results) == 7
+        original = results[0][1]
+        assert gzip.decompress(original).startswith(b"package/")
+        assert all(body == original for _, body in results)
+        assert proxy.fetch(url, worker=True)[1] == original
+        for headers in ({"Range": "bytes=0-9"}, {"Authorization": "Bearer test"}):
+            with pytest.raises(AssertionError, match="returned error: 504"):
+                proxy.fetch(url, worker=True, headers=headers)
+
+        # An unrelated URL must keep the full header identity.
+        metadata = "https://registry.npmjs.org/is-number"
+        proxy.fetch(metadata)
+        proxy.wait_stored(metadata)
+        with pytest.raises(AssertionError, match="returned error: 504"):
+            proxy.fetch(metadata, worker=True, headers={"Cookie": "theme=dark"})
+    finally:
+        proxy.close()

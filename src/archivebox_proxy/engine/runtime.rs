@@ -164,6 +164,17 @@ impl Runtime {
         Ok(filter.matches(request, Some(&response), false))
     }
 
+    fn cache_key_headers(&self, request: &ProxiedRequest) -> &str {
+        // Public files can share one download across browsers. Keep all headers
+        // outside the selected requests so personalized pages remain separate.
+        if let Some(filter) = &self.args.cache_key_headers_filter
+            && !filter.matches(request, None, false)
+        {
+            return "*";
+        }
+        &self.args.cache_key_headers
+    }
+
     fn respects_cache_headers(&self, request: &ProxiedRequest) -> bool {
         self.args.cache_respect_headers
             || self
@@ -191,7 +202,7 @@ impl Runtime {
                 self.finish(
                     &cache::fingerprint(
                         &request,
-                        &self.args.cache_key_headers,
+                        self.cache_key_headers(&request),
                         self.respects_cache_headers(&request),
                     ),
                     (worker, id),
@@ -275,7 +286,7 @@ impl Runtime {
             request.time(),
         );
         let respect_headers = self.respects_cache_headers(&target);
-        let key = cache::fingerprint(&target, &self.args.cache_key_headers, respect_headers);
+        let key = cache::fingerprint(&target, self.cache_key_headers(&target), respect_headers);
         let method = target.method().to_string();
         let cache = self.cache.clone();
         let hit = tokio::task::spawn_blocking(move || {
@@ -365,7 +376,7 @@ impl Runtime {
             });
         }
         let respect_headers = self.respects_cache_headers(request);
-        let key = cache::fingerprint(request, &self.args.cache_key_headers, respect_headers);
+        let key = cache::fingerprint(request, self.cache_key_headers(request), respect_headers);
         if self.args.cache && policy != "record" {
             let hit = self
                 .get(&key, matches!(policy, "replay" | "offline"), request)
@@ -508,7 +519,7 @@ impl Runtime {
             } => {
                 let respect_headers = self.respects_cache_headers(&request);
                 let key =
-                    cache::fingerprint(&request, &self.args.cache_key_headers, respect_headers);
+                    cache::fingerprint(&request, self.cache_key_headers(&request), respect_headers);
                 let owner = (worker, id);
                 let source = if worker { "worker" } else { "visitor" };
                 let method = request.method().as_str();
