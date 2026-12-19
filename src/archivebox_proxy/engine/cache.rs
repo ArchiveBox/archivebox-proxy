@@ -108,10 +108,92 @@ fn python_string(value: &str, out: &mut String) {
     out.push('"');
 }
 
-/// Keep Python's ensure_ascii=True and default separator spaces exactly: changing
-/// the JSON encoding would make every existing persistent cache entry a miss.
+#[derive(Clone)]
+pub struct CacheKeys {
+    exact: String,
+    pub respect_headers: bool,
+    identity: Option<String>,
+}
+
+fn unencoded(fields: &[(String, String)]) -> bool {
+    fields.iter().all(|(name, value)| {
+        !name.eq_ignore_ascii_case("content-encoding")
+            || value.trim().eq_ignore_ascii_case("identity")
+    })
+}
+
+impl CacheKeys {
+    // Until the upstream answers we don't know whether two clients need
+    // different encodings. Let the first finish, then recheck compatibility.
+    pub fn pending(&self) -> &str {
+        self.identity.as_deref().unwrap_or(&self.exact)
+    }
+
+    pub fn storage(&self, fields: &[(String, String)]) -> &str {
+        if unencoded(fields) {
+            self.pending()
+        } else {
+            &self.exact
+        }
+    }
+
+    pub fn lookup(&self, cache: &Cache, historical: bool, method: &str) -> Result<Option<Replay>> {
+        let respect_headers = self.respect_headers;
+        let hit = cache.get_with_policy(&self.exact, historical, method, respect_headers)?;
+        if hit.is_some() {
+            return Ok(hit);
+        }
+        let Some(identity) = &self.identity else {
+            return Ok(None);
+        };
+        // Old rows or an origin ignoring Accept-Encoding may have returned an
+        // encoded body even for identity. Never share those across encodings.
+        Ok(cache
+            .get_with_policy(identity, historical, method, respect_headers)?
+            .filter(|hit| unencoded(&hit.headers)))
+    }
+}
+
+pub fn ignored_cookie(pair: &str, ignored: &[String]) -> bool {
+    pair.split_once('=')
+        .is_some_and(|(name, _)| ignored.iter().any(|key| key == name.trim()))
+}
+
 pub fn fingerprint(request: &ProxiedRequest, key_headers: &str, respect_headers: bool) -> String {
+    cache_keys(request, key_headers, respect_headers, &[], &[], false).exact
+}
+
+pub fn cache_keys(
+    request: &ProxiedRequest,
+    key_headers: &str,
+    respect_headers: bool,
+    ignored_headers: &[String],
+    ignored_cookies: &[String],
+    share_identity: bool,
+) -> CacheKeys {
     let mut fields = headers(request.headers());
+    // Only edit our copy. The server must still see the original cookies and
+    // request priority. Cookie names are case-sensitive, header names aren't.
+    fields.retain_mut(|(name, value)| {
+        if ignored_headers.iter().any(|h| name.eq_ignore_ascii_case(h)) {
+            return false;
+        }
+        if !ignored_cookies.is_empty()
+            && name.eq_ignore_ascii_case("cookie")
+            && value
+                .split(';')
+                .any(|pair| ignored_cookie(pair, ignored_cookies))
+        {
+            *value = value
+                .split(';')
+                .map(str::trim)
+                .filter(|pair| !ignored_cookie(pair, ignored_cookies))
+                .collect::<Vec<_>>()
+                .join("; ");
+            return !value.is_empty();
+        }
+        true
+    });
     if !respect_headers && matches!(request.method().as_str(), "GET" | "HEAD") {
         // A client's local cache must not select a newer origin response while
         // cold clients still receive the saved one. Force-cache serves the same
@@ -135,6 +217,37 @@ pub fn fingerprint(request: &ProxiedRequest, key_headers: &str, respect_headers:
     python_string(uri.split('#').next().unwrap_or(&uri), &mut out);
     out.push_str(", ");
     python_string(&hex::encode(Sha256::digest(request.body())), &mut out);
+    // Share the serialized method, URL and body digest across encodings.
+    // Range offsets may refer to encoded bytes, so never combine ranges.
+    let identity = if share_identity && matches!(request.method().as_str(), "GET" | "HEAD")
+        && !request.headers().contains_key("range") && !request.headers().contains_key("if-range")
+        && (key_headers == "*" || key_headers.split(',').any(|h| h.trim().eq_ignore_ascii_case("accept-encoding")))
+        // Quality weights can reject identity explicitly or via a wildcard.
+        // Leave those negotiations to the exact request key.
+        && !fields.iter().any(|(name, value)| name.eq_ignore_ascii_case("accept-encoding")
+            && (value.contains(';') || value.eq_ignore_ascii_case("identity")))
+    {
+        let mut shared = fields.clone();
+        shared.retain(|(name, _)| !name.eq_ignore_ascii_case("accept-encoding"));
+        shared.push(("accept-encoding".into(), "identity".into()));
+        Some(fingerprint_headers(out.clone(), key_headers, shared))
+    } else {
+        None
+    };
+    CacheKeys {
+        exact: fingerprint_headers(out, key_headers, fields),
+        respect_headers,
+        identity,
+    }
+}
+
+/// Keep Python's ensure_ascii=True and default separator spaces exactly: changing
+/// the JSON encoding would make every existing persistent cache entry a miss.
+fn fingerprint_headers(
+    mut out: String,
+    key_headers: &str,
+    fields: Vec<(String, String)>,
+) -> String {
     if key_headers == "*" {
         let mut omitted: HashSet<String> = HOP.iter().map(|s| (*s).into()).collect();
         omitted.extend(["content-length", "cache-control", "pragma"].map(String::from));
@@ -486,11 +599,12 @@ impl Cache {
             .reader
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .query_row(
+            .prepare_cached(
                 "SELECT filename,status,headers,size,expires FROM responses WHERE key=?",
-                [key],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-            )
+            )?
+            .query_row([key], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })
             .optional()?;
         let Some((filename, status, raw, size, expires)) = row else {
             return Ok(None);

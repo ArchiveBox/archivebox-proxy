@@ -556,3 +556,118 @@ def test_cache_key_headers_apply_only_to_matching_requests(tmp_path):
             proxy.fetch(metadata, worker=True, headers={"Cookie": "theme=dark"})
     finally:
         proxy.close()
+
+
+def test_ignore_named_cookie_and_priority_only_in_cache_key(tmp_path):
+    rules = tmp_path / "rules.json"
+    rules.write_text(
+        json.dumps(
+            {
+                "cache_ignore_headers": ["Priority"],
+                "cache_ignore_cookies": ["notion_browser_id"],
+                "cache_ignore_cookies_filter": "path:/headers | path:/response-headers",
+            }
+        )
+    )
+    proxy = Proxy(
+        tmp_path / "cookies",
+        "--no-record",
+        "--no-replay",
+        "--worker-policy",
+        "offline",
+        "--cache-key-headers",
+        "*",
+        "--rules",
+        str(rules),
+    )
+    url = "https://httpbingo.org/headers"
+    try:
+        headers = {
+            "Priority": "u=1",
+            "Cookie": "theme=dark; notion_browser_id=one; lang=en",
+        }
+        _, original = proxy.fetch(url, headers=headers)
+        proxy.wait_stored(url)
+        # Only matching changes. Forward the actual headers to the site.
+        echoed = json.loads(original)["headers"]
+        assert "notion_browser_id=one" in "; ".join(echoed["Cookie"])
+        assert echoed["Priority"] == ["u=1"]
+        for cookies in [
+            "theme=dark; lang=en",
+            "notion_browser_id=two; theme=dark; lang=en",
+        ]:
+            assert (
+                proxy.fetch(url, headers={"Cookie": cookies}, worker=True)[1]
+                == original
+            )
+        for cookies in [
+            "theme=light; lang=en",
+            "theme=dark; Notion_browser_id=one; lang=en",
+            "theme=dark; other_notion_browser_id=one; lang=en",
+        ]:
+            with pytest.raises(AssertionError, match="returned error: 504"):
+                proxy.fetch(url, headers={"Cookie": cookies}, worker=True)
+        issue = "https://httpbingo.org/response-headers?" + urlencode(
+            {"Set-Cookie": ["notion_browser_id=new", "lang=en"]}, doseq=True
+        )
+        live, _ = proxy.fetch(issue, headers={"Cookie": "notion_browser_id=old"})
+        assert b"set-cookie: notion_browser_id=new" in live
+        proxy.wait_stored(issue)
+        replayed, _ = proxy.fetch(issue, worker=True)
+        assert b"set-cookie: notion_browser_id=" not in replayed
+        assert b"set-cookie: lang=en" in replayed
+        other = "https://httpbingo.org/get"
+        proxy.fetch(other, headers=headers)
+        proxy.wait_stored(other)
+        with pytest.raises(AssertionError, match="returned error: 504"):
+            proxy.fetch(other, worker=True, headers={"Cookie": "theme=dark; lang=en"})
+    finally:
+        proxy.close()
+
+
+def test_share_identity_responses_without_replaying_compressed_bytes(tmp_path):
+    rules = tmp_path / "rules.json"
+    rules.write_text(json.dumps({"cache_share_identity_filter": "method:GET"}))
+    proxy = Proxy(
+        tmp_path / "encoding",
+        "--no-record",
+        "--no-replay",
+        "--worker-policy",
+        "offline",
+        "--cache-key-headers",
+        "range,if-range,accept-encoding",
+        "--rules",
+        str(rules),
+    )
+    url = "https://registry.npmjs.org/is-number/-/is-number-7.0.0.tgz"
+    try:
+        browser = {"Accept-Encoding": "gzip, deflate, br, zstd"}
+        wget = {"Accept-Encoding": "identity", "User-Agent": "Wget/1.25.0"}
+        _, original = proxy.fetch(url, headers=browser)
+        proxy.wait_stored(url)
+        assert gzip.decompress(original).startswith(b"package/")
+        assert proxy.fetch(url, worker=True, headers=wget)[1] == original
+        # A second real tarball exercises the other direction with cold clients
+        # racing to fill the same entry, even when wget gets there first.
+        other = "https://registry.npmjs.org/is-odd/-/is-odd-3.0.1.tgz"
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            results = list(
+                pool.map(lambda h: proxy.fetch(other, headers=h), [wget, browser] * 3)
+            )
+        assert sum(b"x-archivebox-proxy-cache: HIT" in h for h, _ in results) == 5
+        assert gzip.decompress(results[0][1]).startswith(b"package/")
+        assert all(body == results[0][1] for _, body in results)
+        for headers in [
+            {"Accept-Encoding": "gzip, identity;q=0"},
+            {**wget, "Range": "bytes=0-100"},
+        ]:
+            with pytest.raises(AssertionError, match="returned error: 504"):
+                proxy.fetch(url, worker=True, headers=headers)
+        encoded = "https://httpbingo.org/gzip"
+        fields, body = proxy.fetch(encoded, headers=browser)
+        proxy.wait_stored(encoded)
+        assert b"content-encoding: gzip" in fields and gzip.decompress(body)
+        with pytest.raises(AssertionError, match="returned error: 504"):
+            proxy.fetch(encoded, worker=True, headers=wget)
+    finally:
+        proxy.close()

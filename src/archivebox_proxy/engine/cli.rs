@@ -17,6 +17,12 @@ struct RulesFile {
     routes: RouteRules,
     cache_filter: Option<String>,
     cache_key_headers_filter: Option<String>,
+    #[serde(default)]
+    cache_ignore_headers: Vec<String>,
+    #[serde(default)]
+    cache_ignore_cookies: Vec<String>,
+    cache_ignore_cookies_filter: Option<String>,
+    cache_share_identity_filter: Option<String>,
     cache_respect_headers_filter: Option<String>,
     cache_strip_set_cookie_filter: Option<String>,
 }
@@ -51,6 +57,10 @@ pub struct Args {
     pub route_rules: Option<Arc<RouteRules>>,
     pub cache_filter: Option<FlowFilter>,
     pub cache_key_headers_filter: Option<FlowFilter>,
+    pub cache_ignore_headers: Vec<String>,
+    pub cache_ignore_cookies: Vec<String>,
+    pub cache_ignore_cookies_filter: Option<FlowFilter>,
+    pub cache_share_identity_filter: Option<FlowFilter>,
     pub cache_respect_headers_filter: Option<FlowFilter>,
     pub cache_strip_set_cookie_filter: Option<FlowFilter>,
     pub hook: Vec<Vec<String>>,
@@ -166,11 +176,11 @@ fn help(name: &str) -> &'static str {
         "cache-respect-headers" => "Honor origin cache restrictions and expiring credentials",
         "cache-ttl" => "Minimum cache retention (default: 86400 seconds)",
         "cache-key-headers" => {
-            "Comma-separated request headers included in cache keys; '*' matches all end-to-end headers. Requests outside cache_key_headers_filter always match all headers (default: range,accept-encoding,content-type)"
+            "Comma-separated request headers included in cache keys; '*' matches all end-to-end headers. Requests outside cache_key_headers_filter match all non-ignored headers (default: range,accept-encoding,content-type)"
         }
         "cache-exclude" => "Bypass caching for URLs matching this regular expression",
         "rules" => {
-            "Load Proxelar routing rules, cache_filter, cache_key_headers_filter, cache_respect_headers_filter and cache_strip_set_cookie_filter from JSON"
+            "Load Proxelar routing rules, cache_filter, cache_key_headers_filter, cache_ignore_headers, cache_ignore_cookies, cache_ignore_cookies_filter, cache_share_identity_filter, cache_respect_headers_filter and cache_strip_set_cookie_filter from JSON"
         }
         "worker-bind" => "Capture listener address (default: 127.0.0.1)",
         "worker-port" => "Capture listener port (default: 8082)",
@@ -470,6 +480,18 @@ impl Args {
                 .map(|expression| FlowFilter::parse_http_metadata(&expression))
                 .transpose()
                 .context("--rules cache_key_headers_filter")?,
+            cache_ignore_headers: rules.cache_ignore_headers,
+            cache_ignore_cookies: rules.cache_ignore_cookies,
+            cache_ignore_cookies_filter: rules
+                .cache_ignore_cookies_filter
+                .map(|expression| FlowFilter::parse_http_metadata(&expression))
+                .transpose()
+                .context("--rules cache_ignore_cookies_filter")?,
+            cache_share_identity_filter: rules
+                .cache_share_identity_filter
+                .map(|expression| FlowFilter::parse_http_metadata(&expression))
+                .transpose()
+                .context("--rules cache_share_identity_filter")?,
             cache_respect_headers_filter: rules
                 .cache_respect_headers_filter
                 .map(|expression| FlowFilter::parse_http_metadata(&expression))

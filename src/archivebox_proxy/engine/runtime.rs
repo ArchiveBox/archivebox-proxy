@@ -175,6 +175,32 @@ impl Runtime {
         &self.args.cache_key_headers
     }
 
+    fn ignored_cookies(&self, request: &ProxiedRequest) -> &[String] {
+        if self
+            .args
+            .cache_ignore_cookies_filter
+            .as_ref()
+            .is_some_and(|f| !f.matches(request, None, false))
+        {
+            return &[];
+        }
+        &self.args.cache_ignore_cookies
+    }
+
+    fn cache_keys(&self, request: &ProxiedRequest) -> cache::CacheKeys {
+        cache::cache_keys(
+            request,
+            self.cache_key_headers(request),
+            self.respects_cache_headers(request),
+            &self.args.cache_ignore_headers,
+            self.ignored_cookies(request),
+            self.args
+                .cache_share_identity_filter
+                .as_ref()
+                .is_some_and(|f| f.matches(request, None, false)),
+        )
+    }
+
     fn respects_cache_headers(&self, request: &ProxiedRequest) -> bool {
         self.args.cache_respect_headers
             || self
@@ -200,11 +226,7 @@ impl Runtime {
                 // origin fetch or terminate unrelated connections.
                 tracing::error!(request_id=id, error=%format!("{error:#}"), "Cache lookup failed");
                 self.finish(
-                    &cache::fingerprint(
-                        &request,
-                        self.cache_key_headers(&request),
-                        self.respects_cache_headers(&request),
-                    ),
+                    self.cache_keys(&request).pending(),
                     (worker, id),
                     Outcome::Block(503),
                 );
@@ -215,19 +237,17 @@ impl Runtime {
 
     async fn get(
         self: &Arc<Self>,
-        key: &str,
+        keys: &cache::CacheKeys,
         historical: bool,
         request: &ProxiedRequest,
     ) -> Result<Option<Replay>> {
         let cache = self.cache.clone();
-        let key = key.to_owned();
+        let keys = keys.clone();
         let method = request.method().to_string();
-        let respect_headers = self.respects_cache_headers(request);
-        let hit = tokio::task::spawn_blocking(move || {
-            cache.get_with_policy(&key, historical, &method, respect_headers)
-        })
-        .await??;
-        if let Some(hit) = hit
+        let respect_headers = keys.respect_headers;
+        let hit =
+            tokio::task::spawn_blocking(move || keys.lookup(&cache, historical, &method)).await??;
+        if let Some(mut hit) = hit
             && self.cache_matches(request, hit.status, &hit.headers, hit.size)?
         {
             if !historical
@@ -238,6 +258,12 @@ impl Runtime {
             {
                 return Ok(None);
             }
+            // A replay must not assign one profile's ignored identifier to
+            // another, including when the response predates the rule.
+            let ignored = self.ignored_cookies(request);
+            hit.headers.retain(|(name, value)| {
+                !name.eq_ignore_ascii_case("set-cookie") || !cache::ignored_cookie(value, ignored)
+            });
             return Ok(Some(hit));
         }
         Ok(None)
@@ -285,14 +311,11 @@ impl Runtime {
             Bytes::new(),
             request.time(),
         );
-        let respect_headers = self.respects_cache_headers(&target);
-        let key = cache::fingerprint(&target, self.cache_key_headers(&target), respect_headers);
+        let keys = self.cache_keys(&target);
         let method = target.method().to_string();
         let cache = self.cache.clone();
-        let hit = tokio::task::spawn_blocking(move || {
-            cache.get_with_policy(&key, false, &method, respect_headers)
-        })
-        .await??;
+        let hit =
+            tokio::task::spawn_blocking(move || keys.lookup(&cache, false, &method)).await??;
         match hit {
             Some(hit) if (200..300).contains(&hit.status) => {
                 self.cache_matches(&target, hit.status, &hit.headers, hit.size)
@@ -375,11 +398,11 @@ impl Runtime {
                 InterceptDecision::Forward
             });
         }
-        let respect_headers = self.respects_cache_headers(request);
-        let key = cache::fingerprint(request, self.cache_key_headers(request), respect_headers);
+        let keys = self.cache_keys(request);
+        let respect_headers = keys.respect_headers;
         if self.args.cache && policy != "record" {
             let hit = self
-                .get(&key, matches!(policy, "replay" | "offline"), request)
+                .get(&keys, matches!(policy, "replay" | "offline"), request)
                 .await?;
             // Count the initial lookup once per request, excluding cache bypass
             // and internal redirect checks. No persistent statistics writes.
@@ -411,7 +434,7 @@ impl Runtime {
                 let hit =
                     if self.args.cache && self.cache_matches(request, status, &fields, size)? {
                         let cache = self.cache.clone();
-                        let key = key.clone();
+                        let key = keys.storage(&fields).to_owned();
                         let method = method.to_owned();
                         tokio::task::spawn_blocking(move || -> Result<Option<Replay>> {
                             cache.put_with_policy(
@@ -440,15 +463,16 @@ impl Runtime {
             }
         }
         if self.args.cache && policy == "auto" {
+            let key = keys.pending();
             let mut cancelled = false;
             loop {
                 let waiting = {
                     let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(fill) = pending.get(&key) {
+                    if let Some(fill) = pending.get(key) {
                         Some(fill.result.subscribe())
                     } else {
                         pending.insert(
-                            key.clone(),
+                            key.to_owned(),
                             Pending {
                                 owner: (worker, id),
                                 started: Instant::now(),
@@ -474,7 +498,7 @@ impl Runtime {
                 if let Outcome::Block(status) = outcome {
                     return Ok(block(status, "Upstream response incomplete"));
                 }
-                if let Some(hit) = self.get(&key, false, request).await? {
+                if let Some(hit) = self.get(&keys, false, request).await? {
                     tracing::info!("HIT {source} {id} {method} {log_uri}");
                     return replay(hit, method, "disk cache");
                 }
@@ -517,9 +541,9 @@ impl Runtime {
                 body_file,
                 cancelled,
             } => {
-                let respect_headers = self.respects_cache_headers(&request);
-                let key =
-                    cache::fingerprint(&request, self.cache_key_headers(&request), respect_headers);
+                let keys = self.cache_keys(&request);
+                let respect_headers = keys.respect_headers;
+                let key = keys.pending();
                 let owner = (worker, id);
                 let source = if worker { "worker" } else { "visitor" };
                 let method = request.method().as_str();
@@ -529,7 +553,7 @@ impl Runtime {
                     && (!response.body_metadata().truncated
                         || response.headers().get("x-archivebox-proxy-cache") == Some(b"HIT"))
                 {
-                    self.finish(&key, owner, Outcome::Block(response.status().as_u16()));
+                    self.finish(key, owner, Outcome::Block(response.status().as_u16()));
                     return Ok(false);
                 }
                 let mut outcome = Outcome::Done;
@@ -585,7 +609,7 @@ impl Runtime {
                             fields.retain(|(name, _)| !name.eq_ignore_ascii_case("set-cookie"));
                         }
                         let cache = self.cache.clone();
-                        let key = key.clone();
+                        let key = keys.storage(&fields).to_owned();
                         let method = method.to_owned();
                         // Proxelar already spooled the response on disk. Consume
                         // its descriptor directly instead of serializing the body
@@ -615,7 +639,7 @@ impl Runtime {
                 }
                 .await;
                 self.finish(
-                    &key,
+                    key,
                     owner,
                     if result.is_err() {
                         Outcome::Block(503)
