@@ -1,7 +1,7 @@
 //! Cache policy runs inside Proxelar's interception future; bodies never cross an RPC.
 use crate::{
     archive::Archive,
-    cache::{self, Cache, Replay},
+    cache::{self, Cache, Payload, Replay},
     cli::Args,
     hooks,
 };
@@ -441,7 +441,7 @@ impl Runtime {
                                 &key,
                                 status,
                                 &fields,
-                                &mut file,
+                                Payload::Archive(&mut file),
                                 &method,
                                 respect_headers,
                             )?;
@@ -634,7 +634,7 @@ impl Runtime {
                                 &key,
                                 status,
                                 &fields,
-                                &mut file,
+                                Payload::Capture(&mut file),
                                 &method,
                                 respect_headers,
                             )

@@ -34,6 +34,11 @@ const HOP: &[&str] = &[
     "trailer",
 ];
 
+pub enum Payload<'a> {
+    Capture(&'a mut File),
+    Archive(&'a mut File),
+}
+
 pub struct Replay {
     pub status: u16,
     pub headers: Vec<(String, String)>,
@@ -675,7 +680,14 @@ impl Cache {
         payload: &mut File,
         method: &str,
     ) -> Result<bool> {
-        self.put_with_policy(key, status, fields, payload, method, self.respect_headers)
+        self.put_with_policy(
+            key,
+            status,
+            fields,
+            Payload::Archive(payload),
+            method,
+            self.respect_headers,
+        )
     }
 
     pub fn put_with_policy(
@@ -683,10 +695,14 @@ impl Cache {
         key: &str,
         status: u16,
         fields: &[(String, String)],
-        payload: &mut File,
+        payload: Payload<'_>,
         method: &str,
         respect_headers: bool,
     ) -> Result<bool> {
+        let (payload, verify_copy) = match payload {
+            Payload::Capture(file) => (file, false),
+            Payload::Archive(file) => (file, true),
+        };
         let size = payload.metadata()?.len();
         let Some(expires) = self.accept(status, fields, size, method, respect_headers) else {
             return Ok(false);
@@ -704,13 +720,27 @@ impl Cache {
             return Ok(true);
         }
 
-        // Only a missing or damaged body needs staging. The caller owns this
-        // file, so verify the bytes actually copied before publishing the key.
         let mut staged = self.stage()?;
-        let (actual, copied) = copy_hash(payload, Some(staged.as_file_mut()))?;
+        // RequestComplete hands us a finished, anonymous Proxelar spool with
+        // no remaining writer. Let the kernel copy it without hashing the
+        // entire download twice. Archive files can still change on disk, so
+        // verify their copied bytes before associating them with the digest.
+        let copied = if verify_copy {
+            let (actual, copied) = copy_hash(payload, Some(staged.as_file_mut()))?;
+            if actual != digest {
+                bail!("Capture changed while publishing");
+            }
+            copied
+        } else {
+            // Keep the same large writes on platforms without kernel file copying.
+            let mut output = std::io::BufWriter::with_capacity(CHUNK, staged.as_file_mut());
+            let copied = std::io::copy(payload, &mut output)?;
+            output.flush()?;
+            copied
+        };
         payload.rewind()?;
-        if copied != size || actual != digest {
-            bail!("Capture changed while publishing");
+        if copied != size {
+            bail!("Capture size changed while publishing");
         }
         staged.flush()?;
         self.publish(

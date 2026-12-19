@@ -49,3 +49,8 @@ rustls-native-certs = "0.8"
 http = "1"
 ipnet = "2"
 tracing-appender = "0.2"
+
+# The development CLI also handles real downloads. Without SHA instructions,
+# unoptimized digest code alone takes five seconds to publish a Chrome archive.
+[profile.dev.package.sha2]
+opt-level = 3
